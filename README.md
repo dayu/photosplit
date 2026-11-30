@@ -1,0 +1,180 @@
+# photosplit
+
+photosplit takes a flatbed scan with several printed photos on it, finds each
+photo, straightens it, and saves it as its own file.
+
+It only crops and straightens. It does not change colors, brightness or
+sharpness, and it never changes the original scan. It runs offline on a
+normal computer and needs no graphics card.
+
+## Install
+
+You need Python 3.12 or newer.
+
+The simplest way uses [uv](https://docs.astral.sh/uv/), a Python package
+manager. It installs photosplit as a command with its own private copy of
+its libraries, so it does not clash with other Python programs:
+
+```
+uv tool install /path/to/photosplit
+```
+
+Replace `/path/to/photosplit` with the folder that holds this README. To
+update later, run `uv tool install --reinstall /path/to/photosplit`. To
+remove it, run `uv tool uninstall photosplit`.
+
+With pip instead, inside a virtual environment:
+
+```
+python3 -m venv ~/.venvs/photosplit
+~/.venvs/photosplit/bin/pip install /path/to/photosplit
+~/.venvs/photosplit/bin/photosplit --help
+```
+
+To give the program to someone without this folder, build a wheel (a single
+install file) and send them that:
+
+```
+uv build                      # writes dist/photosplit-0.1.0-py3-none-any.whl
+uv tool install photosplit-0.1.0-py3-none-any.whl
+```
+
+The libraries it installs are NumPy, OpenCV (the headless build, with no
+window support), Pillow and tifffile. They have ready-made builds for Linux,
+macOS and Windows, so nothing gets compiled during install.
+
+Check that it works:
+
+```
+photosplit --version
+```
+
+## Use
+
+```
+photosplit scan01.jpg               # one scan, results go to ./out/
+photosplit scans/ -o results/       # every scan in a folder
+photosplit scans/ --dpi 300         # set the resolution yourself
+```
+
+| Argument | Meaning |
+| --- | --- |
+| `INPUT` | One scan file, or a folder of scans. Subfolders are not searched. |
+| `-o DIR` | Output folder. Default: a folder named `out/` next to the scans. |
+| `--dpi N` | Scan resolution in dots per inch. Use it when the file records none, or records a value that cannot be right. |
+| `--debug` | When the program fails on a scan, print the full Python error. |
+| `--version` | Print the version and stop. |
+
+Accepted files are JPEG (`.jpg`, `.jpeg`), PNG (`.png`) and TIFF (`.tif`,
+`.tiff`). Other files in the folder are skipped.
+
+### How to scan
+
+- Close the lid. A white or light gray lid is what the program is tuned for.
+  A dark background also works.
+- Leave a gap of about 3 mm or more between photos, and between each photo
+  and the edge of the glass. Photos that touch come back as one.
+- A small tilt is fine. Under 20 degrees is normal.
+
+### What you get
+
+For a scan named `scan01.jpg`:
+
+```
+out/
+  scan01_1.jpg        first photo
+  scan01_2.jpg        second photo
+  preview/
+    scan01.jpg        small copy of the scan with a box around each photo
+```
+
+Photos are numbered top to bottom, then left to right. Each one is saved in
+the same format as the scan and keeps its resolution and color profile. A
+16-bit TIFF gives 16-bit TIFF photos. JPEG photos are saved at quality 95.
+Running again overwrites files with the same names.
+
+Each photo is straightened. The program measures how far the photo is tilted
+on the glass (up to 45 degrees either way) and turns it back by that angle,
+so the saved photo has level sides. The crop follows the photo's own edge, so
+nothing on the photo is cut off, including a white print border. A tilt over
+20 degrees is still corrected, but gets a warning.
+
+The program does not know which way up a picture is, only where the paper
+edges are. A photo placed on its side or upside down comes out level but
+still on its side or upside down. Rotate it in any photo viewer.
+
+Look at the preview first. A green box is a normal result. A red box is a
+doubtful one.
+
+### Reading the report
+
+The program prints one line per scan:
+
+```
+mitosis_6scan.jpg: 2 photos; 1: 6.01 x 3.99 in, tilt +1.5 deg; 2: 5.95 x 4.00 in, tilt +2.3 deg
+```
+
+A line can carry two kinds of notes.
+
+A `[warning: ...]` is a note on one photo. The result is most likely fine.
+For example, the size is not close to 4x6 or 5x7, or the tilt was over 20
+degrees. One warning says the sides are not in the ratio of a 4x6 or 5x7
+print, which can mean a few millimeters were cut off; check that photo.
+
+`DOUBTFUL` means the result may be wrong, for example two photos that touch
+were found as one, or a photo runs off the edge of the glass. The program
+still saves its best guess. Check the preview and rescan if needed.
+
+### Exit codes
+
+Useful when you run photosplit from a script:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Every scan was processed and none was doubtful. |
+| 1 | At least one scan was doubtful. |
+| 2 | Wrong arguments, or a file could not be read. |
+
+## Limits
+
+- Photos that touch or overlap are not split apart.
+- Photos are not turned upright. A sideways photo stays sideways.
+- Only the first page of a multi-page TIFF is read.
+- The program has been tested on simulated scans and on six real scans from
+  public sources. Some of its settings will need adjusting once it has been
+  run on more real scanners. `DESIGN.md` describes every rule it follows and
+  the known cases where it gets things wrong.
+
+## Development
+
+```
+cd /path/to/photosplit
+uv sync                  # makes .venv/ with the program and the test tools
+uv run photosplit --help
+uv run pytest            # all tests, one worker per CPU core
+uv run pytest -n 0       # one at a time, for a debugger
+```
+
+Some tests use the sample scans in `samples/`, which are not stored in git.
+Those tests are skipped when the folder is missing. To make the simulated
+samples (this downloads photos from picsum.photos and Wikimedia Commons):
+
+```
+uv run python tools/make_samples.py
+uv run photosplit samples/ -o out/
+uv run python tools/check_samples.py --out out
+```
+
+`tools/random_clean.py` runs the program on random generated scans and
+counts photos it got wrong.
+
+The source is in `src/photosplit/`:
+
+| File | What it does |
+| --- | --- |
+| `cli.py` | Reads the arguments, runs each scan, prints the report. |
+| `detect.py` | Finds the photos in a scan. |
+| `crop.py` | Cuts out and straightens one photo. |
+| `imagefile.py` | Reads and writes JPEG, PNG and TIFF, with resolution and color profile. |
+| `preview.py` | Draws the preview image. |
+| `model.py` | The data types passed between the files above. |

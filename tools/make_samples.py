@@ -251,6 +251,97 @@ COMMONS_BW = [
     ("evans_general_store", "General store interior Alabama Walker Evans.jpg"),
 ]
 
+# Photos of kinds the other sets lack, from Wikimedia Commons:
+# (file name here, file title on Commons, why it is a useful test).
+# The file name starts with the kind of photo.
+COMMONS_VARIED = [
+    # Scans of 1950s snapshots, nearly square, each with a thin dark edge.
+    ("oldprint_bilsemester_07", "Bilsemester 1952-07-20 image07.jpg",
+     "1950s snapshot scan, nearly square, thin dark border inside the image"),
+    ("oldprint_bilsemester_06", "Bilsemester 1952-07-20 image06.jpg",
+     "1950s snapshot scan, nearly square, thin dark edge"),
+    ("oldprint_valdemarsvik", "Valdemarsvik 1952-06-22 image01.jpg",
+     "1950s snapshot scan, nearly square, thin dark edge, bright sky to the top edge"),
+    ("oldprint_malmo", "Malmö 1954-10-16 image03.jpg",
+     "1950s snapshot scan, nearly square, thin dark edge, pale sky to the top edge"),
+    ("oldprint_lilla_vasterbron", "Lilla Västerbron 1954-10-31 image01.jpg",
+     "1950s snapshot scan, nearly square, thin dark edge, strong converging lines"),
+    ("oldprint_saffle", "Säffle 1954-07-24vs2.jpg",
+     "1950s snapshot scan, nearly square, thin dark edge, pale sky and light edges"),
+    ("oldprint_bilsemester_09", "Bilsemester 1952-07-22 image09.jpg",
+     "1950s snapshot scan, nearly square, thin dark edge"),
+    # High-key portraits: white or light background up to the edges.
+    ("highkey_aminah", "Aminah Cendrakasih, c. 1959, by Tati Photo Studio.jpg",
+     "portrait on a light studio background, hard on a white lid"),
+    ("highkey_indriati", "Indriati Iskak in a promotional still (c. 1960), "
+                         "by Tati Photo Studio.jpg",
+     "portrait on a light studio background, hard on a white lid"),
+    ("highkey_pratt", "Studio portrait of Charles Daniel Pratt.jpg",
+     "portrait on a pale background, hard on a white lid"),
+    ("highkey_hepburn", "Katharine Hepburn publicity photograph.jpg",
+     "high-key publicity portrait, light background"),
+    ("highkey_white_portrait", "Hayat Amin - white background formal portrait.jpg",
+     "portrait on a pure white background, white on every edge"),
+    ("highkey_cat_studio", "Abyssinian - studio (cropped).jpg",
+     "cat on a white studio background; small original (about 700 pixels)"),
+    # Fog: low contrast everywhere.
+    ("fog_landscape", "Fog landscape scenic.jpg", "fog, low contrast on every edge"),
+    ("fog_altaussee", "Receding Fog over Lake Altaussee.jpg", "fog over a lake, pale edges"),
+    ("fog_huon_sailboat", "Sailboat on the Huon River in the fog (landscape).jpg",
+     "fog, nearly uniform gray"),
+    ("fog_lysekil_bw", "Forested hills in Lysekil in fog - B&W.jpg",
+     "black-and-white fog, wide format"),
+    # Panoramas: very wide prints.
+    ("pano_bjornlunda", "Swedish landscape near Björnlunda (by Pudelek) 01.jpg",
+     "panorama, about 3 to 1"),
+    ("pano_wilder_kaiser", "Going am Wilden Kaiser Panorama 2011-01-29.jpg",
+     "panorama, about 4 to 1, snow and sky"),
+    ("pano_tasman_lake", "Tasman Lake panorama (03-05-06-07).jpg",
+     "panorama, about 3 to 1"),
+    # Fine texture: busy detail everywhere, no smooth areas.
+    ("texture_gray_gravel", "Gray Gravel Rock Texture by Photos Public Domain.jpg",
+     "fine gray texture on every edge"),
+    ("texture_bluemetal", "Bluemetal coarse granite gravel texture.jpg",
+     "coarse gravel texture on every edge"),
+    ("texture_gravel", "Gravel (50547033987).jpg", "gravel texture on every edge"),
+    # Strong straight lines parallel to the edges.
+    ("lines_brick_facade", "Brick facade with slit windows, Quebec City.jpg",
+     "brick rows and window slits parallel to the edges"),
+    ("lines_white_church", "White church facade with arched windows on Margarita Island, "
+                           "Venezuela.jpg",
+     "white facade with straight lines parallel to the edges"),
+    ("lines_window_books", "Window sill books, 3 Little Britain, City of London, "
+                           "England 01.jpg",
+     "window frame and book spines parallel to the edges"),
+    # Old sepia prints, some with a mount or a crease.
+    ("sepia_avery_family", "Fort Spokane Boarding School era. Avery family. Four women and "
+                           "two children Mrs. Avery is seated. Taken c. 1905. "
+                           "(0df5ba2e-f99f-4597-a6fa-ac3010d987dc).jpg",
+     "old sepia print, faded and uneven"),
+    ("sepia_eisenhower_farm", "The Eisenhower Farm in the 19th Century "
+                              "(755bef4e-24f4-4549-8b04-78ab6c8f43bf).jpg",
+     "19th century sepia print, faded"),
+    ("sepia_hook_family", "Hook family portrait, December 1924 (6596215431).jpg",
+     "sepia print on a brown mount with a fold crease"),
+    # Kinds found by searching Commons.
+    ("darkborder_powell_boat", "Major Powell’s Boat, Grand Canyon. USGS 4. Hand colored. - "
+                               "DPLA - 9b2ba408d29b07e4f8efddc3cf94ead2.jpg",
+     "hand-colored lantern slide with a black mask border inside the image"),
+    ("whiteborder_willowvale_picnic", "StateLibQld 2 205392 Willowvale State School picnic, "
+                                      "Warwick, Queensland, 1933.jpg",
+     "print with a white margin and a written caption along the bottom"),
+    ("handcolor_smiling_woman", "Smiling woman, hand colored albumen print from Japan, "
+                                "Honolulu Museum of Art.jpg",
+     "hand-colored albumen print, pale sepia edges"),
+    ("faded_chemical_plants", "CHEMICAL PLANTS ON SHORE ARE CONSIDERED PRIME SOURCE OF "
+                              "POLLUTION - NARA - 546220.jpg",
+     "faded 1970s color slide with a strong magenta cast"),
+    ("faded_store_owner", "MRS. ALBERS AND HER HUSBAND RUN THE ONE REMAINING STORE IN GRAND "
+                          "VALLEY. AS IT BECAME UNPROFITABLE TO OWN AND OPERATE... - NARA - "
+                          "552680.jpg",
+     "faded 1970s color slide with a thin dark edge"),
+]
+
 DOWNLOAD_ERRORS = (urllib.error.URLError, OSError, ValueError, SyntaxError)
 
 
@@ -451,6 +542,7 @@ def download_more_photos() -> dict:
         download_picsum_set("bw_picsum", PICSUM_BW_NAMES, True, sources, summary)
         download_commons_set("hard", COMMONS_HARD, sources, summary)
         download_commons_set("bw_historic", COMMONS_BW, sources, summary)
+        download_commons_set("varied", COMMONS_VARIED, sources, summary)
     finally:
         save_sources(sources)
     return summary
@@ -1143,7 +1235,8 @@ def main(argv: list[str] | None = None) -> int:
               f"{len(entry['photos'])} photos, smallest gap {entry['smallest_gap_mm']} mm")
 
     photo_sets = {folder: sorted(p.name for p in (PHOTOS / folder).glob("*.jpg"))
-                  for folder in ("color2", "hard", "bw_picsum", "bw_historic")}
+                  for folder in ("color2", "hard", "bw_picsum", "bw_historic",
+                                 "varied")}
     truth = {"notes": TRUTH_NOTES, "photo_files": [p.name for p in supply.files],
              "photo_sets": photo_sets, "scans": scans}
     (SAMPLES / "truth.json").write_text(json.dumps(truth, indent=2) + "\n")

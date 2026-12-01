@@ -340,10 +340,15 @@ def add_band(picture: np.ndarray, side: str, kind: str, depth_mm: float, dpi: fl
     return np.clip(out + 0.5, 0, 255).astype(np.uint8)
 
 
+def scanner_blur_sigma(dpi: float) -> float:
+    """Width, in pixels, of the Gaussian blur that scanner_finish adds."""
+    return max(0.45, 0.6 * dpi / 300)
+
+
 def scanner_finish(pixels: np.ndarray, dpi: float, seed: int = 0) -> np.ndarray:
     """Return a copy of a uint8 scan with the slight blur and noise of a scanner."""
     rng = np.random.default_rng([seed, 99])
-    work = cv2.GaussianBlur(pixels.astype(np.float32), (0, 0), max(0.45, 0.6 * dpi / 300))
+    work = cv2.GaussianBlur(pixels.astype(np.float32), (0, 0), scanner_blur_sigma(dpi))
     work += rng.standard_normal(work.shape[:2] + (1,), dtype=np.float32) * 0.9
     work += rng.standard_normal(work.shape, dtype=np.float32) * 0.5
     return np.clip(work + 0.5, 0, 255).astype(np.uint8)
@@ -493,6 +498,28 @@ def _build_tile(spec: PhotoSpec, w: float, h: float, dpi: float, seed: int,
     return tile
 
 
+def tile_seed(seed: int, index: int) -> int:
+    """The seed make_scan uses to draw the print of specs[index].
+
+    seed is the seed given to make_scan. A drawn picture and the grain of a
+    lid_edge band depend on it.
+    """
+    return seed * 1000 + index
+
+
+def print_face(spec: PhotoSpec, dpi: float, seed: int = 0, background: str = "light",
+               lid_level: float | None = None) -> np.ndarray:
+    """Return the print of one spec exactly as make_scan pastes it, upright.
+
+    The result is uint8 RGB: the picture fitted to the print size in pixels,
+    with its white border, black-and-white tone and lid_edge band. seed is
+    tile_seed(scan seed, index of the spec); background and lid_level are the
+    ones given to make_scan.
+    """
+    w, h = spec.size_inches[0] * dpi, spec.size_inches[1] * dpi
+    return _build_tile(spec, w, h, dpi, seed, lid_color(background, lid_level))
+
+
 def make_scan(specs, canvas_inches=(8.5, 11.7), dpi=150, background="light", seed=0,
               shadow=True, lid_level=None) -> tuple[np.ndarray, list[PhotoBox]]:
     """Build a fake scan. Returns (uint8 RGB pixels, true PhotoBox per spec).
@@ -529,7 +556,7 @@ def make_scan(specs, canvas_inches=(8.5, 11.7), dpi=150, background="light", see
             or corners[:, 0].max() > width_px - 1.0 or corners[:, 1].max() > height_px - 1.0
         )
         boxes.append(box)
-        placed.append((spec, cx, cy, w, h, seed * 1000 + index))
+        placed.append((spec, cx, cy, w, h, tile_seed(seed, index)))
 
     def strength_of(setting) -> float:
         return float(setting) if not isinstance(setting, bool) else (1.0 if setting else 0.0)
@@ -540,8 +567,8 @@ def make_scan(specs, canvas_inches=(8.5, 11.7), dpi=150, background="light", see
             if strength > 0:
                 _draw_shadow(canvas, cx, cy, w, h, spec.angle, dpi, strength)
     lid = lid_color(background, lid_level)
-    for spec, cx, cy, w, h, tile_seed in placed:
-        tile = _build_tile(spec, w, h, dpi, tile_seed, lid)
+    for spec, cx, cy, w, h, face_seed in placed:
+        tile = _build_tile(spec, w, h, dpi, face_seed, lid)
         _paste_tile(canvas, tile, cx, cy, w, h, spec.angle)
 
     return np.clip(canvas + 0.5, 0, 255).astype(np.uint8), boxes

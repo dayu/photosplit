@@ -2773,8 +2773,8 @@ def _is_other_print_size(width: float, height: float, dpi: float) -> bool:
     """True when a box has one of the sizes in OTHER_PRINT_SIZES_INCHES."""
     match = PRINT_MATCH_MM / MM_PER_INCH
     short, long = sorted((width / dpi, height / dpi))
-    return any(abs(short - s) <= match and abs(long - l) <= match
-               for s, l in OTHER_PRINT_SIZES_INCHES)
+    return any(abs(short - print_short) <= match and abs(long - print_long) <= match
+               for print_short, print_long in OTHER_PRINT_SIZES_INCHES)
 
 
 def _print_shortfalls(width: float, height: float, dpi: float
@@ -3417,9 +3417,12 @@ def _print_size_gaps(width: float, height: float, dpi: float) -> tuple[float, fl
     or None when the box is not within the tolerance of 4x6 or 5x7.
     """
     short, long = sorted((width / dpi, height / dpi))
-    for s, l in PRINT_SIZES_INCHES:
-        if abs(short - s) <= SIZE_TOLERANCE * s and abs(long - l) <= SIZE_TOLERANCE * l:
-            return (long - l, short - s) if width >= height else (short - s, long - l)
+    for print_short, print_long in PRINT_SIZES_INCHES:
+        if (abs(short - print_short) <= SIZE_TOLERANCE * print_short
+                and abs(long - print_long) <= SIZE_TOLERANCE * print_long):
+            if width >= height:
+                return (long - print_long, short - print_short)
+            return (short - print_short, long - print_long)
     return None
 
 
@@ -3452,8 +3455,10 @@ def _is_joined_size(width: float, height: float, dpi: float | None) -> bool:
     compared instead.
     """
     short, long = sorted((width, height))
-    for s, l in PRINT_SIZES_INCHES:
-        for joined_short, joined_long in (sorted((s, 2.0 * l)), sorted((l, 2.0 * s))):
+    for print_short, print_long in PRINT_SIZES_INCHES:
+        joined_sizes = (sorted((print_short, 2.0 * print_long)),
+                        sorted((print_long, 2.0 * print_short)))
+        for joined_short, joined_long in joined_sizes:
             if dpi is None:
                 ratio = (long / short) / (joined_long / joined_short)
                 if abs(ratio - 1.0) <= JOINED_SIZE_TOLERANCE:

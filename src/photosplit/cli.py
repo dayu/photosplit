@@ -13,17 +13,15 @@ from pathlib import Path
 
 import numpy as np
 
-from photosplit.crop import crop_photo
 from photosplit.imagefile import (
     FORMAT_EXTENSIONS,
     SUPPORTED_EXTENSIONS,
     ImageReadError,
     file_format,
     read_image,
-    write_image,
 )
-from photosplit.model import DetectResult, PhotoBox, ScanImage
-from photosplit.preview import make_preview
+from photosplit.model import DetectResult, PhotoBox
+from photosplit.save import write_scan_outputs
 
 EXIT_OK = 0
 EXIT_DOUBTFUL = 1
@@ -469,31 +467,18 @@ def _process_scan(
             f"the file holds {scan.format} data, so the photos are saved as {extension}"
         )
 
-    for number, box in enumerate(result.photos, start=1):
-        target = out_dir / f"{start}_{number}{extension}"
+    def refuse(target: Path) -> str | None:
         if _is_input_file(target, all_scans):
-            _error(f"not writing {target}: it is one of the input scans")
-            code = EXIT_ERROR
-            continue
-        try:
-            write_image(target, crop_photo(scan.pixels, box, dpi), scan)
-        except (OSError, ValueError) as exc:
-            _error(f"cannot write {target}: {exc}")
-            code = EXIT_ERROR
+            return "it is one of the input scans"
+        return None
 
-    if _is_input_file(preview_path, all_scans):
-        _error(f"not writing {preview_path}: it is one of the input scans")
+    saved = write_scan_outputs(
+        scan, result, dpi, out_dir, output_name, preview_path, refuse=refuse
+    )
+    for message in saved.errors:
+        _error(message)
+    if saved.errors:
         code = EXIT_ERROR
-    else:
-        preview = make_preview(scan.pixels, result)
-        # The scan's color profile fits the preview only for a color scan.
-        profile = scan.icc_profile if scan.pixels.ndim == 3 else None
-        like = ScanImage(pixels=preview, dpi=None, icc_profile=profile, format="JPEG")
-        try:
-            write_image(preview_path, preview, like)
-        except (OSError, ValueError) as exc:
-            _error(f"cannot write {preview_path}: {exc}")
-            code = EXIT_ERROR
 
     # A file this run wrote is "<start>_N" with N up to the count, so it
     # never matches, even if it was in the folder before the run.

@@ -75,8 +75,9 @@ def corner_error(found: PhotoBox, truth: PhotoBox) -> float:
 def close_to_4x6_or_5x7(size_inches) -> bool:
     """The size rule of the design: both sides within 8% of 4x6 or of 5x7."""
     short, long = sorted(size_inches)
-    return any(abs(short - s) <= 0.08 * s and abs(long - l) <= 0.08 * l
-               for s, l in ((4.0, 6.0), (5.0, 7.0)))
+    return any(abs(short - print_short) <= 0.08 * print_short
+               and abs(long - print_long) <= 0.08 * print_long
+               for print_short, print_long in ((4.0, 6.0), (5.0, 7.0)))
 
 
 def expected_warnings(spec: PhotoSpec, dpi_known: bool = True) -> list[str]:

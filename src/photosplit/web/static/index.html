@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>photosplit</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header id="top-bar">
+  <h1>photosplit</h1>
+  <div id="out-dir-line">Photos are saved to <code id="out-dir">...</code></div>
+  <div class="top-buttons">
+    <button type="button" id="save-all" aria-label="Save all scans not opened yet">Save all</button>
+    <button type="button" id="quit" aria-label="Quit photosplit">Quit</button>
+  </div>
+</header>
+
+<div id="message" role="status" aria-live="polite" hidden></div>
+
+<section id="save-all-result" aria-label="Save all result" hidden></section>
+
+<main id="layout">
+  <aside id="left">
+    <div id="drop-zone" aria-label="Drop scans here">
+      <p>Drop scans here</p>
+      <p class="small">JPEG, PNG or TIFF</p>
+      <label class="button" for="file-input">Choose files</label>
+      <input type="file" id="file-input" aria-label="Choose files" multiple
+             accept=".jpg,.jpeg,.png,.tif,.tiff,image/jpeg,image/png,image/tiff">
+    </div>
+    <h2>Scans</h2>
+    <ul id="scan-list" aria-label="Scans"></ul>
+    <p id="scan-list-empty" class="small">No scans yet.</p>
+  </aside>
+
+  <section id="center">
+    <div id="toolbar" aria-label="Tools">
+      <button type="button" id="zoom-out" aria-label="Zoom out">-</button>
+      <button type="button" id="zoom-fit" aria-label="Fit scan to window">Fit</button>
+      <button type="button" id="zoom-in" aria-label="Zoom in">+</button>
+      <span class="sep"></span>
+      <button type="button" id="draw-mode" aria-pressed="false" aria-label="Draw a new box">Draw</button>
+      <button type="button" id="delete-box" aria-label="Delete selected box">Delete</button>
+      <span class="sep"></span>
+      <button type="button" id="turn-ccw" aria-label="Turn photo 90 degrees counter-clockwise">Turn 90 left</button>
+      <button type="button" id="turn-cw" aria-label="Turn photo 90 degrees clockwise">Turn 90 right</button>
+      <button type="button" id="turn-180" aria-label="Turn photo 180 degrees">Turn 180</button>
+      <span class="sep"></span>
+      <label for="tilt">Tilt</label>
+      <input type="number" id="tilt" aria-label="Tilt in degrees" step="0.1" min="-45" max="45">
+      <span class="small">deg</span>
+      <span id="dpi-wrap" hidden>
+        <span class="sep"></span>
+        <label for="dpi">DPI</label>
+        <input type="number" id="dpi" aria-label="Scan resolution in dpi" min="1" step="1">
+      </span>
+      <span class="sep"></span>
+      <button type="button" id="save" class="primary" aria-label="Save this scan">Save</button>
+    </div>
+    <div id="viewport" tabindex="0" aria-label="Scan">
+      <div id="stage">
+        <img id="scan-img" alt="Scan">
+        <svg id="overlay" xmlns="http://www.w3.org/2000/svg" aria-label="Photo boxes"></svg>
+      </div>
+      <div id="viewport-empty">Drop scans on the left, then pick one from the list.</div>
+      <div id="loading" hidden>Finding photos...</div>
+    </div>
+    <p class="small help">Drag a box to move it. Drag its sides or corners to resize. Drag the round handle to tilt.
+      Arrow keys move 1 pixel (Shift: 10). Alt+Left and Alt+Right tilt by 0.1 deg. Delete removes the box.
+      Ctrl+wheel zooms.</p>
+  </section>
+
+  <aside id="right">
+    <div id="scan-info" hidden>
+      <h2 id="scan-name"></h2>
+      <div id="notice" class="notice" hidden></div>
+      <div id="scan-doubts" class="doubts" hidden></div>
+      <p id="report-line" class="small"></p>
+      <h3>Photos</h3>
+      <div id="box-list" aria-label="Photos in this scan"></div>
+    </div>
+    <div id="box-info" hidden>
+      <h3 id="box-title">Photo</h3>
+      <dl>
+        <dt>Size</dt><dd id="box-size"></dd>
+        <dt>Pixels</dt><dd id="box-px"></dd>
+        <dt>Tilt</dt><dd id="box-angle"></dd>
+        <dt>Turn</dt><dd id="box-turn"></dd>
+      </dl>
+      <div id="box-warnings" class="warnings" hidden></div>
+      <div id="box-doubts" class="doubts" hidden></div>
+      <img id="crop-img" alt="Straightened photo" hidden>
+      <p id="crop-wait" class="small" hidden>Making picture...</p>
+    </div>
+    <div id="save-result" aria-label="Save result" hidden></div>
+  </aside>
+</main>
+
+<div id="stopped" hidden>
+  <div>
+    <h2>photosplit has stopped</h2>
+    <p>You can close this tab.</p>
+  </div>
+</div>
+</body>
+</html>

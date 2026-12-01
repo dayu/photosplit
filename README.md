@@ -135,6 +135,83 @@ Useful when you run photosplit from a script:
 | 1 | At least one scan was doubtful. |
 | 2 | Wrong arguments, or a file could not be read. |
 
+## Check and fix the boxes on a page
+
+`photosplit-web` opens a page in your browser where you can see the boxes
+before anything is saved, fix the ones that are wrong, and then save.
+
+```
+photosplit-web                      # photos go to ./photosplit-out/
+photosplit-web -o results/ --dpi 300
+```
+
+| Argument | Meaning |
+| --- | --- |
+| `-o DIR` | Output folder. Default: `photosplit-out/` in the current folder. It is made when you first save. |
+| `--dpi N` | Resolution for scans whose file records none, or records a value that cannot be right. You can also type it on the page for each scan. |
+| `--port N` | Port for the page. Default: any free port. The address is printed when the program starts. |
+| `--no-browser` | Do not open the browser. Open the printed address yourself. |
+
+The program runs a small web server on your own computer. Only this
+computer can reach it (it listens on 127.0.0.1), and it refuses requests
+that come from other web sites. Nothing is sent over the internet.
+
+Drag scans onto the page, or use the Choose files button. The page keeps a
+copy of each scan in a temporary folder and never changes the originals.
+The temporary folder is deleted when the program stops.
+
+Click a scan to see its boxes. Finding the photos takes a second or two
+per scan. A green box is a normal result and a red box is a doubtful one,
+as in the preview. On the page you can:
+
+- drag a box to move it, or drag its sides and corners to resize it;
+- change the tilt with the round handle above the box, or type the exact angle;
+- move the selected box by one pixel with the arrow keys, and change its
+  tilt by 0.1 degrees with Alt+Left and Alt+Right;
+- delete a box (Delete key) or draw a new one;
+- turn a photo by 90 or 180 degrees, so a photo that lies on its side
+  comes out upright.
+
+While you work, the page shows each photo's size in inches and the 4x6 and
+5x7 checks, and a small picture of the straightened photo.
+
+Nothing is written until you click Save. Save writes the same files as the
+`photosplit` command: the photos at the top of the output folder and the
+preview in `preview/`. It also writes your boxes and their warnings to
+`preview/<scan>.boxes.json`, together with a fingerprint of the scan file
+and the name and fingerprint of each photo file it wrote. Photo files that
+an earlier save of that scan wrote and this save does not write again are
+deleted, for example the higher numbers when you save fewer photos than
+before. The page lists the files it wrote and deleted.
+
+Save only writes over or deletes photo files that the page saved earlier
+for the same scan and that nobody changed since. If the output folder
+already holds another file with the name of a photo, for example
+`page_1.jpg` next to the scan `page.jpg`, or you edited a saved photo,
+nothing is saved and the page names that file. Move the file away or
+start `photosplit-web` with another output folder. Save also never writes
+over a file that is one of the scans on the page.
+
+Save all saves every scan you have not opened. It uses the boxes saved
+earlier in a `.boxes.json` file when there is one for that scan, and
+otherwise the boxes the program found. Doubtful scans are skipped and
+listed; click Save all again to save those too.
+
+When you drop the same scan again later (same file name, same content),
+the page uses the boxes from its `.boxes.json` file instead of finding the
+photos again, and saves to the same file names as before. A scan with
+another name never takes the file names of a saved scan. If a file with the
+same name has different content, the old boxes are not used, the page says
+so, and Save replaces the old photos and boxes of that name.
+
+The `photosplit` command does not read `.boxes.json` files. Running it on
+the same scans overwrites the photos you saved from the page with its own
+results.
+
+Quit stops the program, as does Ctrl+C or closing the terminal. A save that
+is running is finished first; Save all stops after the scan it is saving.
+The page warns you first if you have fixes that are not saved.
+
 ## Limits
 
 - Photos that touch or overlap are not split apart.
@@ -178,3 +255,6 @@ The source is in `src/photosplit/`:
 | `imagefile.py` | Reads and writes JPEG, PNG and TIFF, with resolution and color profile. |
 | `preview.py` | Draws the preview image. |
 | `model.py` | The data types passed between the files above. |
+| `save.py` | Writes the photo files and the preview of one scan, for the command and the page. |
+| `web/server.py` | The `photosplit-web` server: takes scans from the page, checks boxes, saves. |
+| `web/static/` | The page itself: HTML, JavaScript and CSS, with no build step. |

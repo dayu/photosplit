@@ -86,7 +86,43 @@ the program runs offline and needs no graphics card.
    to 6 mm deep (less when several edges have bars, see step 3). These are the dark bars and shadows a scanner leaves at its
    edges.
 6. Close small gaps in the marked areas and fill their insides, so a photo
-   with a pale sky still counts as one solid region.
+   with a pale sky still counts as one solid region. Then remove shapes
+   thinner than 0.1 inch (dust, hairs and stray lines). A photo that lies
+   flat against a scan border has no marked edge on that side, so a pale
+   part that runs out to the border stays open and is not filled. So after
+   the thin shapes are removed, the program looks at each scan border in
+   turn. Where a region meets that border at several places, it closes the
+   border from the first to the last of them and fills again. Only the
+   parts of a region that are still there after the thin shapes are
+   removed count, so a hair or a trail of dust that runs to the border does
+   not count as the region meeting it. The closing is dropped when it
+   leaves a notch of glass next to the newly filled part, inside the
+   outline's convex hull (the smallest shape without dents that holds it).
+   That notch is what a gap between two prints looks like when a hair or a
+   scrap of paper lies across it: the gap runs on past the hair. A pale
+   part of one photo ends at the photo's own outer edge and leaves no
+   notch. Glass that runs out to a scan border does not count as a notch,
+   and for a region that meets both sides of a scan corner the hull takes
+   in that corner. A pale corner of a photo that lies in a scan corner is
+   then open to the border and is not taken for a notch.
+   Two prints on the same border whose corners touch or overlap leave a
+   V-shaped gap that opens onto the border. Their edges join along a seam
+   that can be much longer than 0.1 inch, so the notch beyond it is not
+   next to the gap. The closing is therefore also dropped when a notch at
+   least 0.1 inch thick lies anywhere straight in from the newly filled
+   part: in the same columns for the top and bottom borders, or the same
+   rows for the left and right ones. The prints then keep the "not close
+   to a rectangle" doubt.
+   The regions are formed again in this way with the cells of step 7
+   added. Next to a pale part of a photo those cells can reach 4 to 10 mm
+   out onto the glass. Two more rules apply then. A notch counts for the
+   rule above only where the regions of the pixel tests also leave one,
+   because the cells can stick out past a photo and leave a notch between
+   them. And the closing is dropped when cells that meet the same border
+   lie outside the tilted rectangle around the pixel test region and the
+   newly filled part, past the rim of cells next to any photo, and number
+   at least 12. Without that rule the closed region would pass as a
+   rectangle and the photo would take in that strip of glass.
 7. Test the empty area. The empty glass looks the same everywhere, so it
    can be tested far more strictly than one pixel at a time. The program
    splits the working copy into cells of about 1 mm. For each cell it

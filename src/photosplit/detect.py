@@ -862,15 +862,222 @@ def _edge_bars(marked: np.ndarray, work_dpi: float = WORK_DPI) -> list[int]:
     return cleared
 
 
-def _solid_shapes(mask: np.ndarray, work_dpi: float = WORK_DPI) -> np.ndarray:
-    """Fill the inside of every outline, then remove thin shapes."""
+def _border_closings(filled: np.ndarray, solid: np.ndarray, work_dpi: float = WORK_DPI,
+                     seen: np.ndarray | None = None, rim: int = 1) -> np.ndarray | None:
+    """Find the pieces of scan border that close a photo lying against it.
+
+    A photo pushed flat against the border of the scan has no marked edge
+    on that side: the scan ends there. A pale part of the photo that runs
+    out to the border is then open to the outside, and filling the outline
+    leaves it out. This returns the border pixels that close such a gap, or
+    None when there are none.
+
+    filled: the filled outlines, before thin shapes are removed.
+    solid: the same after thin shapes are removed.
+    seen: when filled holds the cells of the empty-area model, the 0/255
+        mask of the regions that the pixel tests gave; otherwise None.
+    rim: with seen, the width in pixels of a square that reaches over the
+        rim of cells the model marks next to any photo (see _model_regions).
+
+    For each filled shape and each scan border, the piece runs from the
+    first to the last place where the shape meets that border. Only places
+    where the shape is still there after thin shapes are removed count, so
+    a hair or a trail of dust that runs to the border is not a place where
+    the shape meets it.
+
+    The pieces of a shape are used only when the closed shape has no notch
+    of lid next to the newly filled part. The pale part of one photo is
+    bounded on its far side by the photo's own outer edge. A gap between
+    two prints that a hair or a scrap of paper joins leaves a notch of lid
+    on the far side of that hair or scrap, where the gap runs on past it.
+    They are also dropped when a notch at least as thick as the thin shapes
+    lies straight in from the newly filled part, however far away: two
+    prints whose corners touch or overlap join along a seam of their edges,
+    and the notch lies beyond that seam.
+
+    With seen given, the pieces of a shape are also used only when the
+    model adds nothing that meets a scan border outside the tilted
+    rectangle around what the pixel tests found there and the newly filled
+    part, apart from the rim. Next to a pale part of a photo that runs out
+    to the border, the model's cells can reach some millimetres out into
+    the lid along the border. An open gap keeps such a shape from passing
+    as a rectangle; closed, it would pass, and the photo would take in
+    that lid.
+    """
+    count, labels = cv2.connectedComponents(filled, connectivity=8)
+    if count <= 1:
+        return None
+    h, w = filled.shape
+    sides = ((0, slice(None)), (slice(None), w - 1), (h - 1, slice(None)), (slice(None), 0))
+    wanted: dict[int, list[tuple[tuple, int, int]]] = {}
+    meets: dict[int, set[int]] = {}
+    for number, side in enumerate(sides):
+        line = labels[side]
+        thick = np.flatnonzero(solid[side])
+        for label in np.unique(line[thick]):
+            if label == 0:
+                continue
+            meets.setdefault(int(label), set()).add(number)
+            at = thick[line[thick] == label]
+            first, last = int(at[0]), int(at[-1])
+            if np.all(line[first:last + 1] == label):
+                continue
+            wanted.setdefault(int(label), []).append((side, first, last))
+    if not wanted:
+        return None
+
+    # A hair or scrap that closes the gap off is thinner than the thin
+    # shapes that are removed, so a notch beyond it lies within that
+    # distance of the newly filled part.
+    k = max(3, int(round(OPEN_INCHES * work_dpi)) | 1)
+    near = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
+    thin = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    # Scan corners, each after the two sides (top, right, bottom, left) it
+    # joins.
+    corners = {(0, 1): (w - 1, 0), (1, 2): (w - 1, h - 1),
+               (2, 3): (0, h - 1), (0, 3): (0, 0)}
+    runs = np.zeros_like(filled)
+    found = False
+    for label, gaps in wanted.items():
+        shape = np.where(labels == label, 255, 0).astype(np.uint8)
+        closed = shape.copy()
+        for side, first, last in gaps:
+            closed[side][first:last + 1] = 255
+        whole = _fill_outlines(closed)
+        hole = cv2.bitwise_and(whole, cv2.bitwise_not(shape))
+        if not hole.any():
+            continue
+        # A shape that meets both sides of a scan corner may hold a pale
+        # corner of the photo, open to both sides. The hull then takes in
+        # that corner, so that the pale corner runs out to the scan border
+        # and is not taken for a notch.
+        extra = [c for pair, c in corners.items() if set(pair) <= meets[label]]
+        notch = _notches(whole, extra)
+        if cv2.bitwise_and(notch, cv2.dilate(hole, near)).any():
+            continue
+        # Two prints whose corners touch or overlap close the gap between
+        # them along a seam of their own edges, which can be much longer
+        # than the thin shape distance. Beyond the seam, in line with the
+        # gap, their far edges then leave a notch at least as thick as the
+        # thin shapes that are removed. A pale part of one photo has the
+        # photo's straight far edge there instead. The model's cells can
+        # stick out of a photo and leave a notch between them, and the
+        # regions of the pixel tests can miss a pale part of a photo that
+        # the model has, so with seen a notch counts here only where both
+        # leave one.
+        if seen is not None:
+            core = cv2.bitwise_or(cv2.bitwise_and(whole, seen), hole)
+            notch = cv2.bitwise_and(notch, _notches(core, extra))
+        deep = cv2.morphologyEx(notch, cv2.MORPH_OPEN, thin)
+        if cv2.bitwise_and(deep, _swept_in(hole, gaps)).any():
+            continue
+        if seen is not None and _reaches_out_at_border(whole, core, rim, gaps):
+            continue
+        for side, first, last in gaps:
+            runs[side][first:last + 1] = 255
+        found = True
+    return runs if found else None
+
+
+def _notches(shape: np.ndarray, extra_points) -> np.ndarray:
+    """Return the notches of lid in a 0/255 shape as a 0/255 mask.
+
+    A notch is lid inside the convex hull of the shape and of extra_points
+    (x, y), less the one pixel slivers that drawing a tilted edge leaves,
+    and less lid that runs out to a scan border: that lid is open to the
+    outside there, like a pale part of a photo that is being closed.
+    """
+    contours, _ = cv2.findContours(shape, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    points = np.concatenate(contours).reshape(-1, 2)
+    if extra_points:
+        points = np.concatenate([points, np.array(extra_points, dtype=points.dtype)])
+    hull = np.zeros_like(shape)
+    cv2.fillPoly(hull, [cv2.convexHull(points)], 255)
+    notch = cv2.morphologyEx(cv2.bitwise_and(hull, cv2.bitwise_not(shape)), cv2.MORPH_OPEN,
+                             cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
+    return _without_border_shapes(notch)
+
+
+def _reaches_out_at_border(whole: np.ndarray, core: np.ndarray, rim: int, gaps) -> bool:
+    """Tell whether a closed shape reaches past what the pixel tests found.
+
+    whole: the closed and filled shape, with the cells of the empty-area
+    model. core: the part of it that the pixel tests found, with the newly
+    filled part. gaps: the (side, first, last) border pieces that closed
+    it. Past means outside the tilted rectangle around core, widened by a
+    rim x rim square, in pieces that meet a scan border along which the
+    shape was closed and hold at least LID_MIN_NEW_CELLS cells of the model
+    in all.
+    """
+    contours, _ = cv2.findContours(core, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    box = cv2.boxPoints(cv2.minAreaRect(np.concatenate(contours)))
+    known = np.zeros_like(whole)
+    cv2.fillPoly(known, [np.round(box).astype(np.int32)], 255)
+    known = cv2.dilate(known, cv2.getStructuringElement(cv2.MORPH_RECT, (rim, rim)))
+    beyond = cv2.bitwise_and(whole, cv2.bitwise_not(known))
+    _, labels = cv2.connectedComponents(beyond, connectivity=8)
+    at = np.unique(np.concatenate([labels[side] for side, _, _ in gaps]))
+    at_border = np.isin(labels, at[at > 0])
+    return int(at_border.sum()) >= LID_CELL_PX * LID_CELL_PX * LID_MIN_NEW_CELLS
+
+
+def _swept_in(hole: np.ndarray, gaps) -> np.ndarray:
+    """Sweep the parts of a hole that open onto each border piece straight in.
+
+    hole: 0/255 mask of the newly filled part of one shape.
+    gaps: (side, first, last) border pieces, as _border_closings makes them.
+
+    Returns a 0/255 mask holding, for each piece, every row or column of
+    the scan that the hole parts at that piece cross: the columns for the
+    top and bottom borders, the rows for the left and right ones.
+    """
+    _, labels = cv2.connectedComponents(hole, connectivity=8)
+    out = np.zeros_like(hole)
+    for side, first, last in gaps:
+        at = np.unique(labels[side][first:last + 1])
+        parts = np.isin(labels, at[at > 0])
+        if isinstance(side[0], int):
+            out[:, parts.any(axis=0)] = 255
+        else:
+            out[parts.any(axis=1), :] = 255
+    return out
+
+
+def _without_border_shapes(mask: np.ndarray) -> np.ndarray:
+    """Return a 0/255 mask without the shapes that meet a scan border."""
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    h, w = mask.shape
+    x, y, sw, sh = (stats[:, i] for i in range(4))
+    at_border = (x == 0) | (y == 0) | (x + sw == w) | (y + sh == h)
+    at_border[0] = True
+    return np.where(at_border[labels], 0, mask).astype(np.uint8)
+
+
+def _solid_shapes(mask: np.ndarray, work_dpi: float = WORK_DPI,
+                  seen: np.ndarray | None = None, rim: int = 1) -> np.ndarray:
+    """Fill the inside of every outline, then remove thin shapes.
+
+    A shape that lies against a scan border is closed along that border
+    first where _border_closings finds a gap that belongs to the shape.
+    seen and rim are passed on to _border_closings.
+    """
+    # Thin shapes are dust, hairs, and lines that enclose nothing.
+    k = max(3, int(round(OPEN_INCHES * work_dpi)) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    filled = _fill_outlines(mask)
+    solid = cv2.morphologyEx(filled, cv2.MORPH_OPEN, kernel)
+    runs = _border_closings(filled, solid, work_dpi, seen, rim)
+    if runs is None:
+        return solid
+    return cv2.morphologyEx(_fill_outlines(cv2.bitwise_or(filled, runs)), cv2.MORPH_OPEN, kernel)
+
+
+def _fill_outlines(mask: np.ndarray) -> np.ndarray:
+    """Fill the inside of every outer outline in a 0/255 mask."""
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     filled = np.zeros_like(mask)
     cv2.drawContours(filled, contours, -1, 255, cv2.FILLED)
-    # Thin shapes are dust, hairs, and lines that enclose nothing.
-    k = max(3, int(round(OPEN_INCHES * work_dpi)) | 1)
-    return cv2.morphologyEx(filled, cv2.MORPH_OPEN,
-                            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    return filled
 
 
 def _marks(work: np.ndarray, bg: np.ndarray, spread: float,
@@ -908,21 +1115,25 @@ def _marks(work: np.ndarray, bg: np.ndarray, spread: float,
 
 
 def _regions_from_marks(marked: np.ndarray, px_per_inch: float | None,
-                        work_dpi: float = WORK_DPI) -> np.ndarray:
+                        work_dpi: float = WORK_DPI, seen: np.ndarray | None = None,
+                        rim: int = 1) -> np.ndarray:
     """Turn marked pixels into solid regions. Returns a 0/255 mask.
 
     px_per_inch: resolution of the working copy, or None when the scan
         resolution is unknown.
     work_dpi: resolution of the working copy that the gap closing and the
         thin shape removal use. It is WORK_DPI when the resolution is unknown.
+    seen, rim: when marked holds the cells of the empty-area model too,
+        the regions that the pixel tests gave and the width of the rim of
+        model cells around them; see _border_closings.
     """
     # Close small gaps, then fill the inside of every outline.
     k = max(3, int(round(CLOSE_INCHES * work_dpi)) | 1)
     closed = cv2.morphologyEx(marked, cv2.MORPH_CLOSE,
                               cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
-    mask = _solid_shapes(closed, work_dpi)
+    mask = _solid_shapes(closed, work_dpi, seen, rim)
     if px_per_inch is not None:
-        mask = _split_joined_photos(mask, marked, px_per_inch, work_dpi)
+        mask = _split_joined_photos(mask, marked, px_per_inch, work_dpi, seen, rim)
     return mask
 
 
@@ -933,8 +1144,9 @@ def _rect_sides(shape: np.ndarray) -> tuple[float, float]:
     return min(w, h) + 1.0, max(w, h) + 1.0
 
 
-def _split_joined_photos(mask: np.ndarray, marked: np.ndarray,
-                         px_per_inch: float, work_dpi: float = WORK_DPI) -> np.ndarray:
+def _split_joined_photos(mask: np.ndarray, marked: np.ndarray, px_per_inch: float,
+                         work_dpi: float = WORK_DPI, seen: np.ndarray | None = None,
+                         rim: int = 1) -> np.ndarray:
     """Undo joins that only the gap closing made.
 
     Closing gaps is there to complete the outline of one photo. With a
@@ -947,9 +1159,11 @@ def _split_joined_photos(mask: np.ndarray, marked: np.ndarray,
     is too big to be one print and holds two or more shapes that are each
     big enough to be a photo. A region that fits one print is never split,
     because a photo with a pale band across it also gives two shapes.
+
+    seen, rim: as for _regions_from_marks.
     """
     thin = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-    bodies = _solid_shapes(cv2.morphologyEx(marked, cv2.MORPH_OPEN, thin), work_dpi)
+    bodies = _solid_shapes(cv2.morphologyEx(marked, cv2.MORPH_OPEN, thin), work_dpi, seen, rim)
     count, body_labels, stats, _ = cv2.connectedComponentsWithStats(bodies, connectivity=8)
     min_side = JOINED_PART_MIN_INCHES * px_per_inch
     big = []
@@ -1422,11 +1636,11 @@ def _model_regions(mask: np.ndarray, marked: np.ndarray, model: _LidModel, regio
     marks[:hc * n, :wc * n] = cv2.resize(model.not_empty.astype(np.uint8) * 255, (wc * n, hc * n),
                                          interpolation=cv2.INTER_NEAREST)
     both = cv2.bitwise_or(marked, marks)
-    grown = _regions_from_marks(both, px_per_inch, work_dpi)
     # A cell next to a photo holds a part of its shadow or of its blurred
     # edge, and in a JPEG file the ripples of the edge reach RIPPLE_PX
     # pixels of the scan. Such a rim alone changes nothing.
     k = 2 * max(2 * n, int(math.ceil(RIPPLE_PX * ww / full_shape[1])) + n) + 1
+    grown = _regions_from_marks(both, px_per_inch, work_dpi, seen=mask, rim=k)
     rim = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_RECT, (k, k)))
     if cv2.countNonZero(cv2.bitwise_and(grown, cv2.bitwise_not(rim))) < n * n * LID_MIN_NEW_CELLS:
         return regions, labels

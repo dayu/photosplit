@@ -13,8 +13,9 @@ import pytest
 from photosplit import detect
 from photosplit.detect import detect_photos
 from photosplit.model import PhotoBox
-from synth import (PhotoSpec, add_dust_specks, add_paper_scrap, add_side_shadow,
-                   make_picture, make_scan, output_order)
+import roundtrip as rt
+from synth import (PhotoSpec, _spec_corners, add_dust_specks, add_paper_scrap, add_side_shadow,
+                   make_picture, make_scan, output_order, smallest_gap_inches)
 
 DPI = 150
 ANGLE_TOLERANCE = 0.5   # degrees, from the design
@@ -489,6 +490,167 @@ def test_pale_band_across_a_photo_does_not_split_it():
     result = detect_photos(pixels, DPI)
     assert_all_found(result, truth)
     assert not result.doubtful
+
+
+@pytest.mark.parametrize("band_inches", [1.0, 1.5])
+def test_photo_flush_in_a_corner_with_a_pale_band_to_the_border(band_inches):
+    """A lid-colored band that runs out to the scan border stays in the photo.
+
+    The print lies flat against the right and bottom borders of the scan, so
+    those two sides have no marked edge. The band is open to the outside
+    there, and must still be filled as part of the photo.
+    """
+    width, height = int(3.5 * DPI), int(5 * DPI)
+    picture = make_picture(width, height, "scene", seed=5)
+    x0 = int((1.75 - band_inches / 2) * DPI)
+    picture[int(2.0 * DPI):, x0:x0 + int(band_inches * DPI)] = (236, 235, 233)
+    specs = [PhotoSpec((8.5 - 1.75, 11.7 - 2.5), (3.5, 5), 0.0, picture=picture)]
+    pixels, truth = make_scan(specs, dpi=DPI, background="light", seed=9)
+    result = detect_photos(pixels, DPI)
+    assert len(result.photos) == 1
+    assert result.photos[0].doubts == [detect.DOUBT_TOUCHES_BORDER]
+    assert_matches(result.photos[0], truth[0])
+
+
+def _hair(pixels: np.ndarray, start_inches, end_inches, level: int, width: int) -> np.ndarray:
+    out = pixels.copy()
+    start = tuple(int(round(v * DPI)) for v in start_inches)
+    end = tuple(int(round(v * DPI)) for v in end_inches)
+    cv2.line(out, start, end, (level, level, level), width)
+    return out
+
+
+@pytest.mark.parametrize("hair_above_border", [0.5, 2.5, 4.5])
+def test_hair_across_the_gap_between_two_flush_prints_does_not_join_them(hair_above_border):
+    """Two prints flush against the bottom border stay two photos.
+
+    A hair across the 4 mm gap between them joins their marks into one
+    shape that meets the border on both sides of the gap. Closing the
+    border there would fill the gap and merge the prints.
+    """
+    gap = 4 / 25.4
+    specs = [PhotoSpec((0.2 + 1.75, 11.7 - 2.5), (3.5, 5), 0.0),
+             PhotoSpec((0.2 + 3.5 + gap + 1.75, 11.7 - 2.5), (3.5, 5), 0.0)]
+    pixels, truth = make_scan(specs, dpi=DPI, background="light", seed=5)
+    middle, y = 0.2 + 3.5 + gap / 2, 11.7 - hair_above_border
+    pixels = _hair(pixels, (middle - 0.2, y), (middle + 0.2, y), 60, 1)
+    result = detect_photos(pixels, DPI)
+    assert_all_found(result, truth)
+    assert all(p.doubts == [detect.DOUBT_TOUCHES_BORDER] for p in result.photos)
+
+
+def test_hair_from_a_flush_print_to_the_border_does_not_grow_it():
+    """A hair from the side of a flush print down to the same border.
+
+    The hair meets the border away from the print, so the print's shape
+    meets the border at two places with lid between them. That lid is not
+    part of the photo.
+    """
+    specs = [PhotoSpec((3.0, 11.7 - 3), (4, 6), 0.0)]
+    pixels, truth = make_scan(specs, dpi=DPI, background="light", seed=3)
+    pixels = _hair(pixels, (5.0 - 0.02, 11.7 - 0.5), (5.5, 11.7 - 0.007), 40, 2)
+    result = detect_photos(pixels, DPI)
+    assert len(result.photos) == 1
+    assert result.photos[0].doubts == [detect.DOUBT_TOUCHES_BORDER]
+    assert_matches(result.photos[0], truth[0])
+
+
+def test_hairs_to_the_border_do_not_make_a_near_print_touch_it():
+    """A print 3 mm from the border, with two hairs running to the border.
+
+    The hairs join the print to the border at two places. The strip of lid
+    between the print and the border must stay out of the region, or the
+    photo is wrongly said to touch the border.
+    """
+    gap = 3 / 25.4
+    specs = [PhotoSpec((4.25, 11.7 - gap - 2.0), (6, 4), 0.0)]
+    pixels, truth = make_scan(specs, dpi=DPI, background="light", seed=11)
+    for x in (2.0, 6.0):
+        pixels = _hair(pixels, (x, 11.7 - gap - 0.05), (x + 0.02, 11.7), 110, 2)
+    result = detect_photos(pixels, DPI)
+    assert len(result.photos) == 1
+    assert result.photos[0].doubts == []
+    assert_matches(result.photos[0], truth[0])
+
+
+@pytest.mark.parametrize("size, tilt", [((3.5, 5), 4.0), ((3.5, 5), 5.0), ((3, 4), 4.0),
+                                        ((2.5, 3.5), 4.0)])
+def test_flush_prints_touching_at_their_top_corners_stay_doubtful(size, tilt):
+    """Two prints flush on the bottom border, tilted toward each other.
+
+    Their top corners touch, so the lid between them is a narrow V that
+    opens onto the border. Closing the border under it would fill it and
+    make the pair look like one rectangle. The marked edges fill the tip
+    of the V, so the notch between the two top edges lies far above the
+    rest of the V.
+    """
+    left = PhotoSpec((0, 0), size, tilt)
+    corners = _spec_corners(left)
+    x0 = 0.4 - corners[:, 0].min()
+    y0 = 11.7 - corners[:, 1].max()
+    touch_x = x0 + corners[:, 0].max()
+    specs = [PhotoSpec((x0, y0), size, tilt), PhotoSpec((2 * touch_x - x0, y0), size, -tilt)]
+    assert abs(smallest_gap_inches(specs)) < 0.01
+    pixels, truth = make_scan(specs, dpi=DPI, background="light", seed=2)
+    result = detect_photos(pixels, DPI)
+    if len(result.photos) == 2:
+        assert_all_found(result, truth)
+    else:
+        assert all(set(p.doubts) - {detect.DOUBT_TOUCHES_BORDER} for p in result.photos)
+
+
+def _model_shape_with_a_spur(spur: bool):
+    """Work-size masks of a print flush in the bottom right corner.
+
+    The print has a pale part open to the bottom border. The pixel tests
+    found the print without that part. The empty-area model found the same,
+    and with spur=True also a spur of cells out in the lid, along the lower
+    left side of the print, as it does next to a pale part of a photo.
+    Returns (model shape, pixel test regions).
+    """
+    seen = np.zeros((400, 300), np.uint8)
+    seen[150:, 100:] = 255
+    seen[330:, 120:200] = 0
+    shape = seen.copy()
+    if spur:
+        shape[300:, 70:100] = 255
+    return shape, seen
+
+
+def test_border_closing_of_the_model_is_dropped_when_the_model_reaches_out():
+    """The spur meets the border that the closing runs along."""
+    shape, seen = _model_shape_with_a_spur(spur=True)
+    # Without the pixel test regions the spur is not noticed.
+    assert detect._border_closings(shape, shape) is not None
+    assert detect._border_closings(shape, shape, seen=seen, rim=21) is None
+
+
+def test_border_closing_of_the_model_is_kept_when_the_model_stays_in():
+    """The closing runs from the print's left side to the scan corner."""
+    shape, seen = _model_shape_with_a_spur(spur=False)
+    runs = detect._border_closings(shape, shape, seen=seen, rim=21)
+    assert runs is not None
+    assert np.flatnonzero(runs[-1]).tolist() == list(range(100, 300))
+
+
+@pytest.mark.skipif(not (rt.PHOTOS / "bw_historic" / "lange_dust_storm.jpg").is_file(),
+                    reason="samples/photos/ is not downloaded")
+@pytest.mark.parametrize("seed", [0, 1, 2, 3])
+def test_flush_print_with_a_pale_sky_takes_in_no_lid(seed):
+    """A print flush in the bottom right corner, its blown-out sky to the left.
+
+    The sky runs out to the bottom border and is the same color as the lid,
+    so the left side has no edge near the bottom. Next to the sky the cells
+    of the empty-area model reach out into the lid. Closing the model's
+    shape along the bottom border must not make that spur part of the photo.
+    """
+    picture = rt.load_photo(rt.PHOTOS / "bw_historic" / "lange_dust_storm.jpg", (4, 6))
+    specs = [PhotoSpec((8.5 - 2, 11.7 - 3), (4, 6), 0.0, picture=picture)]
+    pixels, truth = make_scan(specs, dpi=DPI, background="light", seed=seed)
+    result = detect_photos(pixels, DPI)
+    assert len(result.photos) == 1
+    assert detect.DOUBT_TOUCHES_BORDER in result.photos[0].doubts
+    assert_matches(result.photos[0], truth[0], edge_tolerance=0.06 * DPI)
 
 
 def test_dpi_none_skips_the_size_check():

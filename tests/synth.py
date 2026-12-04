@@ -62,6 +62,17 @@ class PhotoSpec:
         of it is pure background color.
     shadow: None to use the shadow setting of make_scan, or the setting for
         this photo alone: True, False, or a strength such as 0.5.
+    shadow_sides: None, or a shadow for each side of this photo alone, see
+        make_scan and real_shadow. It replaces the thin shadow line.
+    deckle_mm: 0 for a straight paper edge. A larger number gives a wavy
+        (deckled) edge: the paper edge moves in and out by up to this many
+        millimeters. The true box stays the rectangle around the outermost
+        points of the paper.
+    corner_radius_mm: 0 for square corners. A larger number rounds the
+        four paper corners with that radius, as many lab prints are. The
+        true box stays the rectangle around the paper. Where two such
+        prints lie edge to edge, the lid shows in a small opening at each
+        end of the line where they meet.
     """
 
     center_inches: tuple[float, float]
@@ -73,6 +84,9 @@ class PhotoSpec:
     lid_edge: str | None = None
     lid_edge_inches: float = 0.6
     shadow: bool | float | None = None
+    shadow_sides: dict | None = None
+    deckle_mm: float = 0.0
+    corner_radius_mm: float = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -424,11 +438,13 @@ def _local_coords(shape, cx: float, cy: float, w: float, h: float, angle: float,
     return slice(y0, y1), slice(x0, x1), u, v
 
 
-def _draw_shadow(canvas: np.ndarray, cx, cy, w, h, angle, dpi: float, strength: float) -> None:
+def _draw_shadow(canvas: np.ndarray, cx, cy, w, h, angle, dpi: float, strength: float,
+                 radius: float = 0.0) -> None:
     """Darken a thin soft line just outside a rectangle, in place.
 
     The line is about 0.3 mm wide on the top and left and about 0.6 mm wide
     and stronger on the bottom and right, like the shadow of a print's edge.
+    radius: the radius of rounded paper corners in pixels, or 0.
     """
     px_per_mm = dpi / MM_PER_INCH
     wide = 0.6 * px_per_mm
@@ -440,6 +456,8 @@ def _draw_shadow(canvas: np.ndarray, cx, cy, w, h, angle, dpi: float, strength: 
     out_u = np.maximum(np.abs(u) - hw, 0.0)
     out_v = np.maximum(np.abs(v) - hh, 0.0)
     dist = np.sqrt(out_u * out_u + out_v * out_v)
+    if radius > 0:
+        dist = np.maximum(_rounded_outside(u, v, hw, hh, radius), 0.0)
     strong_side = np.maximum(np.clip(u - hw + 0.5, 0.0, 1.0), np.clip(v - hh + 0.5, 0.0, 1.0))
     width = (0.3 + 0.3 * strong_side) * px_per_mm
     depth = (0.10 + 0.18 * strong_side) * strength
@@ -447,8 +465,182 @@ def _draw_shadow(canvas: np.ndarray, cx, cy, w, h, angle, dpi: float, strength: 
     canvas[rows, cols] *= (1.0 - depth * fall * fall)[:, :, None]
 
 
-def _paste_tile(canvas: np.ndarray, tile: np.ndarray, cx, cy, w, h, angle) -> None:
-    """Paste a tile as a tilted w x h rectangle with soft edges, in place."""
+# The shadow measured in a gap of the real scan samples/real/packed_five_3x5.jpg
+# (300 dpi, white lid): on one side of a print the lid is about 45 levels
+# darker at the paper edge, and the shadow is 0.7 to 0.85 mm wide. The two
+# sides next to it have a weak shadow and the opposite side has none.
+REAL_SHADOW_LEVELS = 45.0
+REAL_SHADOW_WIDTH_MM = 0.8
+# A lid_level for a lid that the scanner clips to pure white: almost every
+# pixel of the bare lid is 255 and has no noise, as in an overexposed scan.
+# The lid is brighter than the scanner can record, so a faint shadow (a few
+# percent darker) is clipped away too and only a strong one stays visible.
+CLIPPED_LID_LEVEL = 265.0
+
+
+def real_shadow(strong_side: str = "bottom", levels: float = REAL_SHADOW_LEVELS,
+                width_mm: float = REAL_SHADOW_WIDTH_MM, weak: float = 0.25,
+                lid_level: float = LIGHT_LID_LEVEL) -> dict:
+    """A shadow like the one of a real print on a white lid, for shadow_sides.
+
+    The shadow is strong on one side, weak on the two sides next to it and
+    absent on the opposite side. levels: how many levels darker the lid is
+    at the paper edge of the strong side, for a lid of lid_level. weak: the
+    shadow of the two neighboring sides as a share of the strong one, in
+    depth and in width.
+    """
+    if strong_side not in SIDES:
+        raise ValueError(f"unknown side: {strong_side!r}")
+    strength = levels / lid_level
+    across = ("left", "right") if strong_side in ("top", "bottom") else ("top", "bottom")
+    sides = {strong_side: (strength, width_mm)}
+    if weak > 0:
+        for side in across:
+            sides[side] = (strength * weak, max(width_mm * weak, 0.25))
+    return sides
+
+
+def _deckle_inset(spec: PhotoSpec, w: float, h: float, dpi: float, seed: int):
+    """How far the paper edge lies inside the rectangle along each side.
+
+    Returns None for a straight edge, or a dict side -> array with one
+    inset in pixels for every pixel step along that side.
+    """
+    if spec.deckle_mm <= 0:
+        return None
+    px_per_mm = dpi / MM_PER_INCH
+    rng = np.random.default_rng([seed, 61])
+    out = {}
+    for side in SIDES:
+        count = max(4, int(math.ceil(w if side in ("top", "bottom") else h)) + 2)
+        s = np.arange(count) / px_per_mm  # millimeters along the side
+        wave = np.zeros(count)
+        # Slow waves of 6 to 10 mm with smaller, faster ones on top.
+        for period, share in ((rng.uniform(6.0, 10.0), 0.6), (rng.uniform(2.0, 3.5), 0.3),
+                              (rng.uniform(0.8, 1.4), 0.1)):
+            wave += share * (0.5 + 0.5 * np.sin(2 * np.pi * (s / period + rng.random())))
+        wave -= wave.min()  # the outermost point lies on the rectangle
+        out[side] = (wave / max(wave.max(), 1e-6) * spec.deckle_mm * px_per_mm).astype(np.float32)
+    return out
+
+
+def _side_distances(u, v, hw: float, hh: float, inset=None) -> dict:
+    """Distance of each pixel outward from each side of a rectangle.
+
+    Negative inside. With an inset (see _deckle_inset) the distance is
+    measured from the wavy paper edge.
+    """
+    out = {"top": -v - hh, "bottom": v - hh, "left": -u - hw, "right": u - hw}
+    if inset is not None:
+        for side in SIDES:
+            along, half = (u, hw) if side in ("top", "bottom") else (v, hh)
+            index = np.clip(np.rint(along + half), 0, len(inset[side]) - 1).astype(np.intp)
+            out[side] = out[side] + inset[side][index]
+    return out
+
+
+def _rounded_outside(u, v, hw: float, hh: float, radius: float):
+    """Signed distance of each pixel from a rectangle with rounded corners.
+
+    Negative inside. radius is in pixels and must be larger than 0.
+    """
+    radius = min(radius, hw, hh)
+    qu = np.abs(u) - (hw - radius)
+    qv = np.abs(v) - (hh - radius)
+    out = np.sqrt(np.maximum(qu, 0.0) ** 2 + np.maximum(qv, 0.0) ** 2)
+    return out + np.minimum(np.maximum(qu, qv), 0.0) - radius
+
+
+def _in_corner(u, v, hw: float, hh: float, radius: float):
+    """True where a pixel lies beyond the start of a rounded corner."""
+    radius = min(radius, hw, hh)
+    return (np.abs(u) > hw - radius) & (np.abs(v) > hh - radius)
+
+
+def _draw_side_shadows(canvas: np.ndarray, cx, cy, w, h, angle, dpi: float, sides: dict,
+                       inset=None, radius: float = 0.0) -> None:
+    """Darken the lid outside chosen sides of a rectangle, in place.
+
+    sides: side name -> (strength, width in mm). The lid is darker by the
+    share `strength` right at the paper edge and the shadow fades to
+    nothing over the width. radius: the radius of rounded paper corners in
+    pixels, or 0. In a rounded corner the shadows of both sides follow the
+    curved edge.
+    """
+    for side in sides:
+        if side not in SIDES:
+            raise ValueError(f"unknown side: {side!r}")
+    px_per_mm = dpi / MM_PER_INCH
+    widest = max((width for _, width in sides.values()), default=0.0) * px_per_mm
+    found = _local_coords(canvas.shape, cx, cy, w, h, angle, widest + 2)
+    if found is None:
+        return
+    rows, cols, u, v = found
+    hw, hh = w / 2.0, h / 2.0
+    distance = _side_distances(u, v, hw, hh, inset)
+    darker = np.zeros(u.shape, np.float32)
+    for side, (strength, width_mm) in sides.items():
+        if strength <= 0 or width_mm <= 0:
+            continue
+        out = np.maximum(distance[side], 0.0)
+        # Past the end of the side the shadow ends in a round corner.
+        past = np.maximum(np.abs(u) - hw, 0.0) if side in ("top", "bottom") \
+            else np.maximum(np.abs(v) - hh, 0.0)
+        dist = np.sqrt(out * out + past * past)
+        outside = distance[side] > -0.5
+        if radius > 0:
+            curved = _rounded_outside(u, v, hw, hh, radius)
+            corner = _in_corner(u, v, hw, hh, radius)
+            dist = np.where(corner, np.maximum(curved, 0.0), dist)
+            outside = np.where(corner, outside & (curved > -0.5), outside)
+        fall = np.clip(1.0 - dist / max(width_mm * px_per_mm, 0.5), 0.0, 1.0)
+        darker = np.maximum(darker, np.where(outside, strength * fall * fall, 0.0))
+    canvas[rows, cols] *= (1.0 - darker)[:, :, None]
+
+
+def lid_unevenness(width_px: int, height_px: int, dpi: float, slope=None,
+                   glass_edge_shadow=None) -> np.ndarray:
+    """Levels to add to a bare lid to make it uneven, as float32 (H, W).
+
+    slope: None, or (levels, side). The lid gets darker in a straight ramp
+        toward that side of the scan, by that many levels in all.
+    glass_edge_shadow: None, or (side, levels, width in mm), or a list of
+        those. The lid is darker by that many levels right at that edge of
+        the glass, and the shadow fades smoothly to nothing over the width.
+    """
+    w, h = int(width_px), int(height_px)
+    out = np.zeros((h, w), np.float32)
+
+    def toward(side: str) -> np.ndarray:
+        """Distance of each pixel from a side of the scan, in pixels."""
+        if side not in SIDES:
+            raise ValueError(f"unknown side: {side!r}")
+        if side in ("top", "bottom"):
+            d = np.arange(h, dtype=np.float32) + 0.5
+            return (d if side == "top" else h - d)[:, None] * np.ones((1, w), np.float32)
+        d = np.arange(w, dtype=np.float32) + 0.5
+        return (d if side == "left" else w - d)[None, :] * np.ones((h, 1), np.float32)
+
+    if slope is not None:
+        levels, side = slope
+        length = h if side in ("top", "bottom") else w
+        out -= float(levels) * (1.0 - toward(side) / length)
+    if glass_edge_shadow is not None:
+        shadows = [glass_edge_shadow] if isinstance(glass_edge_shadow[0], str) \
+            else list(glass_edge_shadow)
+        for side, levels, width_mm in shadows:
+            t = np.clip(toward(side) / max(width_mm * dpi / MM_PER_INCH, 1.0), 0.0, 1.0)
+            out -= float(levels) * (0.5 + 0.5 * np.cos(np.pi * t))
+    return out
+
+
+def _paste_tile(canvas: np.ndarray, tile: np.ndarray, cx, cy, w, h, angle, inset=None,
+                radius: float = 0.0) -> None:
+    """Paste a tile as a tilted w x h rectangle with soft edges, in place.
+
+    inset: None, or the wavy paper edge from _deckle_inset. radius: the
+    radius of rounded corners in pixels, or 0 for square corners.
+    """
     found = _local_coords(canvas.shape, cx, cy, w, h, angle, 2)
     if found is None:
         return
@@ -462,6 +654,12 @@ def _paste_tile(canvas: np.ndarray, tile: np.ndarray, cx, cy, w, h, angle) -> No
                        cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
     # Share of each pixel that lies inside the rectangle.
     outside = np.maximum(np.abs(u) - hw, np.abs(v) - hh)
+    if inset is not None:
+        distance = _side_distances(u, v, hw, hh, inset)
+        outside = np.maximum(np.maximum(distance["top"], distance["bottom"]),
+                             np.maximum(distance["left"], distance["right"]))
+    if radius > 0:
+        outside = np.maximum(outside, _rounded_outside(u, v, hw, hh, radius))
     alpha = np.clip(0.5 - outside, 0.0, 1.0)[:, :, None]
     region = canvas[rows, cols]
     canvas[rows, cols] = region + (warped.astype(np.float32) - region) * alpha
@@ -520,8 +718,14 @@ def print_face(spec: PhotoSpec, dpi: float, seed: int = 0, background: str = "li
     return _build_tile(spec, w, h, dpi, seed, lid_color(background, lid_level))
 
 
+def rounded_tile(spec: PhotoSpec, dpi: float) -> dict:
+    """The corner radius setting for _paste_tile, empty for square corners."""
+    return {"radius": spec.corner_radius_mm * dpi / MM_PER_INCH} if spec.corner_radius_mm > 0 else {}
+
+
 def make_scan(specs, canvas_inches=(8.5, 11.7), dpi=150, background="light", seed=0,
-              shadow=True, lid_level=None) -> tuple[np.ndarray, list[PhotoBox]]:
+              shadow=True, lid_level=None, shadow_sides=None, lid_slope=None,
+              glass_edge_shadow=None) -> tuple[np.ndarray, list[PhotoBox]]:
     """Build a fake scan. Returns (uint8 RGB pixels, true PhotoBox per spec).
 
     The boxes are in the same order as the specs; use output_order() for the
@@ -533,6 +737,17 @@ def make_scan(specs, canvas_inches=(8.5, 11.7), dpi=150, background="light", see
         background, False draws none, and a number scales its strength
         (0.2 gives a very faint line). A dark background never gets one.
     lid_level: brightness of the background, to override the default.
+        CLIPPED_LID_LEVEL gives a lid that is pure white (255) everywhere.
+    shadow_sides: None, or a shadow for each side of every print, in place
+        of the thin shadow line: a dict of side name ("top", "bottom",
+        "left", "right", as the print lies before the tilt) -> (strength,
+        width in mm). The lid is darker by the share `strength` at the
+        paper edge. Sides not named get no shadow. real_shadow() returns
+        the pattern measured on a real scan. Light background only.
+    lid_slope: None, or (levels, side): the lid gets darker toward that
+        side of the scan by that many levels in all, see lid_unevenness.
+    glass_edge_shadow: None, or (side, levels, width in mm), or a list of
+        those: a soft shadow that fades in from an edge of the glass.
 
     A spec may set its own shadow strength (PhotoSpec.shadow), make the print
     black and white (PhotoSpec.bw), or make one side of the picture the
@@ -541,6 +756,9 @@ def make_scan(specs, canvas_inches=(8.5, 11.7), dpi=150, background="light", see
     width_px = int(round(canvas_inches[0] * dpi))
     height_px = int(round(canvas_inches[1] * dpi))
     canvas = make_background(width_px, height_px, background, seed, lid_level)
+    if lid_slope is not None or glass_edge_shadow is not None:
+        canvas += lid_unevenness(width_px, height_px, dpi, lid_slope,
+                                 glass_edge_shadow)[:, :, None]
 
     placed = []
     boxes: list[PhotoBox] = []
@@ -562,14 +780,24 @@ def make_scan(specs, canvas_inches=(8.5, 11.7), dpi=150, background="light", see
         return float(setting) if not isinstance(setting, bool) else (1.0 if setting else 0.0)
 
     if background == "light":
-        for spec, cx, cy, w, h, _ in placed:
+        for spec, cx, cy, w, h, face_seed in placed:
+            sides = shadow_sides if spec.shadow_sides is None else spec.shadow_sides
+            # Rounded corners are passed only when there are some, so that
+            # tests that wrap these helpers keep working.
+            rounded = ({"radius": spec.corner_radius_mm * dpi / MM_PER_INCH}
+                       if spec.corner_radius_mm > 0 else {})
+            if sides is not None:
+                _draw_side_shadows(canvas, cx, cy, w, h, spec.angle, dpi, sides,
+                                   _deckle_inset(spec, w, h, dpi, face_seed), **rounded)
+                continue
             strength = strength_of(shadow if spec.shadow is None else spec.shadow)
             if strength > 0:
-                _draw_shadow(canvas, cx, cy, w, h, spec.angle, dpi, strength)
+                _draw_shadow(canvas, cx, cy, w, h, spec.angle, dpi, strength, **rounded)
     lid = lid_color(background, lid_level)
     for spec, cx, cy, w, h, face_seed in placed:
         tile = _build_tile(spec, w, h, dpi, face_seed, lid)
-        _paste_tile(canvas, tile, cx, cy, w, h, spec.angle)
+        _paste_tile(canvas, tile, cx, cy, w, h, spec.angle,
+                    _deckle_inset(spec, w, h, dpi, face_seed), **rounded_tile(spec, dpi))
 
     return np.clip(canvas + 0.5, 0, 255).astype(np.uint8), boxes
 
@@ -645,6 +873,53 @@ def add_side_shadow(pixels: np.ndarray, box: PhotoBox, side: str = "bottom",
     return np.clip(canvas + 0.5, 0, 255).astype(np.uint8)
 
 
+# The line where two prints of samples/real/packed_five_seam.jpg (300 dpi,
+# white lid) meet edge to edge: about 0.25 mm wide, and at its middle the
+# lid color times these shares (the paper edges and their shadow make it a
+# little warmer and darker than the lid).
+SEAM_TINT = (0.83, 0.79, 0.76)
+SEAM_WIDTH_MM = 0.25
+
+
+def add_seam_line(pixels: np.ndarray, start, end, dpi: float, lid, share: float = 1.0,
+                  width_mm: float = SEAM_WIDTH_MM) -> np.ndarray:
+    """Return a copy of an RGB scan with the seam of two prints drawn in.
+
+    start, end: the ends of the line in scan pixels. lid: the lid color.
+    share: how strongly the seam shows, 1.0 as on the real scan, 0.25 for
+    a faint one. The line has soft ends, so it stops where it is told.
+    """
+    canvas = pixels.astype(np.float32)
+    a, b = np.asarray(start, np.float64), np.asarray(end, np.float64)
+    length = float(np.linalg.norm(b - a))
+    if length <= 0 or share <= 0:
+        return pixels.copy()
+    direction = (b - a) / length
+    normal = np.array([-direction[1], direction[0]])
+    half = width_mm * dpi / MM_PER_INCH / 2.0
+    h, w = canvas.shape[:2]
+    x0 = max(0, int(math.floor(min(a[0], b[0]) - half - 2)))
+    x1 = min(w, int(math.ceil(max(a[0], b[0]) + half + 2)))
+    y0 = max(0, int(math.floor(min(a[1], b[1]) - half - 2)))
+    y1 = min(h, int(math.ceil(max(a[1], b[1]) + half + 2)))
+    if x0 >= x1 or y0 >= y1:
+        return pixels.copy()
+    X, Y = np.meshgrid(np.arange(x0, x1) + 0.5 - a[0], np.arange(y0, y1) + 0.5 - a[1])
+    along = X * direction[0] + Y * direction[1]
+    across = np.abs(X * normal[0] + Y * normal[1])
+    cover = np.clip(half + 0.5 - across, 0.0, 1.0) * np.clip(
+        np.minimum(along, length - along) + 0.5, 0.0, 1.0)
+    color = np.array(lid, np.float32) * np.array(SEAM_TINT, np.float32)
+    if canvas.ndim == 2:
+        color = np.float32(color.mean())
+        alpha = (cover * share).astype(np.float32)
+    else:
+        alpha = (cover * share).astype(np.float32)[:, :, None]
+    region = canvas[y0:y1, x0:x1]
+    canvas[y0:y1, x0:x1] = region + (color - region) * alpha
+    return np.clip(canvas + 0.5, 0, 255).astype(np.uint8)
+
+
 def add_dust_specks(pixels: np.ndarray, count=40, dpi=150, seed=0, max_size_mm=0.7) -> np.ndarray:
     """Return a copy of an RGB scan with dust specks and a few short hairs.
 
@@ -679,6 +954,29 @@ def add_dust_specks(pixels: np.ndarray, count=40, dpi=150, seed=0, max_size_mm=0
 # ---------------------------------------------------------------------------
 
 
+def visible_box_error(found: PhotoBox, expected: PhotoBox, shape) -> float:
+    """Maximum distance in pixels between the two visible print footprints.
+
+    Clip both boxes to the scanned area. For convex polygons the farthest
+    point from the other polygon is always at a vertex. Checking vertices
+    in both directions measures both missing paper and excess crop.
+    """
+    h, w = shape[:2]
+    scan = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
+    polygons = []
+    for box in (found, expected):
+        area, polygon = cv2.intersectConvexConvex(scan, box.corners().astype(np.float32))
+        if area <= 0:
+            return math.inf
+        polygons.append(polygon.reshape(-1, 2))
+    error = 0.0
+    first, second = polygons
+    for a, b in ((first, second), (second, first)):
+        for x, y in a:
+            error = max(error, -cv2.pointPolygonTest(b, (float(x), float(y)), True))
+    return error
+
+
 def _spec_corners(spec: PhotoSpec) -> np.ndarray:
     box = PhotoBox(spec.center_inches, spec.size_inches[0], spec.size_inches[1], spec.angle)
     return box.corners().astype(np.float32)
@@ -688,6 +986,24 @@ def _point_to_segment(p, a, b) -> float:
     ab, ap = b - a, p - a
     t = float(np.clip(np.dot(ap, ab) / np.dot(ab, ab), 0.0, 1.0))
     return float(np.linalg.norm(ap - t * ab))
+
+
+def closest_distance_inches(first: PhotoSpec, second: PhotoSpec) -> float:
+    """Smallest distance between the paper of two prints, in inches.
+
+    This is the real gap between two tilted prints: the distance at the
+    place where they come closest. Prints that overlap give 0.
+    """
+    a, b = _spec_corners(first), _spec_corners(second)
+    area, _ = cv2.intersectConvexConvex(a, b)
+    if area > 0:
+        return 0.0
+    best = math.inf
+    for p, q in ((a, b), (b, a)):
+        for point in p:
+            for k in range(4):
+                best = min(best, _point_to_segment(point, q[k], q[(k + 1) % 4]))
+    return best
 
 
 def smallest_gap_inches(specs, canvas_inches=(8.5, 11.7)) -> float:

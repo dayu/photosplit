@@ -14,6 +14,14 @@ from pathlib import Path
 
 import numpy as np
 
+# No scan is longer than this many inches. The glass of an A3 scanner is
+# 16.5 inches long. Programs that do not know the resolution often write 72
+# or 96, which makes a scan of 3510 pixels 49 or 37 inches long, so a
+# resolution value that makes the scan longer is not used. A scan with no
+# resolution has at least its long side in pixels divided by this many
+# dots per inch.
+MAX_SCAN_INCHES = 18.0
+
 
 @dataclass
 class ScanImage:

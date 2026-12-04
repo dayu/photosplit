@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 
 import cv2
@@ -10,6 +11,7 @@ import pytest
 
 from photosplit.model import PhotoBox
 from synth import (
+    SIDES,
     PhotoSpec,
     add_dust_specks,
     add_paper_scrap,
@@ -335,3 +337,168 @@ def test_fast_enough_at_150_dpi():
     # the same amount. On its own the scan takes about 0.3 to 0.45 s, which
     # is 3.5 to 4.5 times the reference.
     assert min(scan_times) < 12.0 * min(reference_times)
+
+
+# ---------------------------------------------------------------------------
+# Settings that make a fake scan more like a real white-lid scan
+# ---------------------------------------------------------------------------
+
+
+def _lid_profile(pixels, box, side, dpi, reach_mm=2.0):
+    """Mean lid brightness at each pixel step outward from one side of an
+    upright print, over the middle half of that side."""
+    reach = int(reach_mm / 25.4 * dpi)
+    x0, x1 = box.center[0] - box.width / 2, box.center[0] + box.width / 2
+    y0, y1 = box.center[1] - box.height / 2, box.center[1] + box.height / 2
+    qx, qy = int(box.width / 4), int(box.height / 4)
+    gray = pixels.astype(np.float32).mean(axis=2)
+    if side == "bottom":
+        return gray[int(round(y1)):int(round(y1)) + reach, int(x0) + qx:int(x1) - qx].mean(axis=1)
+    if side == "top":
+        return gray[int(round(y0)) - reach:int(round(y0)), int(x0) + qx:int(x1) - qx].mean(axis=1)[::-1]
+    if side == "right":
+        return gray[int(y0) + qy:int(y1) - qy, int(round(x1)):int(round(x1)) + reach].mean(axis=0)
+    return gray[int(y0) + qy:int(y1) - qy, int(round(x0)) - reach:int(round(x0))].mean(axis=0)[::-1]
+
+
+def _shadow_depth(spec, side, dpi, canvas=(4.0, 4.0), **settings):
+    """How many levels darker the lid is at each pixel step outward from
+    one side of a print, compared with the same scan without any shadow."""
+    shaded, boxes = make_scan([spec], canvas_inches=canvas, dpi=dpi, seed=3, **settings)
+    plain_spec = PhotoSpec(spec.center_inches, spec.size_inches, spec.angle, picture=spec.picture)
+    bare, _ = make_scan([plain_spec], canvas_inches=canvas, dpi=dpi, seed=3,
+                        **{**settings, "shadow_sides": {}})
+    return _lid_profile(bare, boxes[0], side, dpi) - _lid_profile(shaded, boxes[0], side, dpi)
+
+
+@pytest.mark.parametrize("dpi", [150, 300, 600])
+@pytest.mark.parametrize("strong", ["top", "bottom", "left", "right"])
+def test_real_shadow_is_strong_on_one_side_and_absent_opposite(dpi, strong):
+    """The pattern measured on a real scan: about 45 levels at the paper
+    edge of one side, about 0.8 mm wide at any resolution, a weak shadow
+    on the two sides next to it and none on the opposite side."""
+    from synth import real_shadow
+    spec = PhotoSpec((2.0, 2.0), (3.0, 3.0), 0.0, picture="dark")
+    opposite = {"top": "bottom", "bottom": "top", "left": "right", "right": "left"}[strong]
+    px_per_mm = dpi / 25.4
+    depth = {side: _shadow_depth(spec, side, dpi, shadow_sides=real_shadow(strong))
+             for side in SIDES}
+    # Strong side: about 45 levels at the paper edge, gone at 0.8 mm. The
+    # first pixel is half a pixel away from the edge, so it is a little less.
+    assert 32.0 <= depth[strong][0] <= 46.0, depth[strong][0]
+    assert np.all(np.abs(depth[strong][int(math.ceil(0.85 * px_per_mm)):]) < 0.6)
+    half = depth[strong][int(0.4 * px_per_mm)]
+    assert 5.0 <= half <= 20.0  # still dark halfway through the width
+    # Opposite side: no shadow at all.
+    assert np.all(np.abs(depth[opposite]) < 0.6)
+    # The two sides next to it: weak.
+    for side in SIDES:
+        if side not in (strong, opposite):
+            assert 2.0 <= depth[side][0] <= 12.0, (side, depth[side][0])
+
+
+def test_shadow_sides_of_one_spec_replace_the_scan_setting():
+    plain = PhotoSpec((2.0, 2.0), (3.0, 3.0), 0.0, picture="dark")
+    own = PhotoSpec((2.0, 2.0), (3.0, 3.0), 0.0, picture="dark",
+                    shadow_sides={"right": (0.3, 1.0)})
+    assert abs(_shadow_depth(plain, "right", 150, shadow_sides={})[0]) < 0.6
+    assert _shadow_depth(own, "right", 150, shadow_sides={})[0] > 40.0
+    assert abs(_shadow_depth(own, "left", 150, shadow_sides={})[0]) < 0.6
+    # The thin line of the default shadow is not drawn as well.
+    assert abs(_shadow_depth(own, "left", 150)[0]) < 0.6
+
+
+def test_shadow_of_one_print_does_not_darken_the_print_next_to_it():
+    """Shadows lie on the lid. A print closer than the shadow is wide
+    covers the part that would fall on it."""
+    gap = 0.3 / 25.4
+    specs = [PhotoSpec((1.5, 2.0), (2.0, 3.0), 0.0, picture="dark"),
+             PhotoSpec((1.5 + 2.0 + gap, 2.0), (2.0, 3.0), 0.0, picture="dark")]
+    with_shadow, boxes = make_scan(specs, canvas_inches=(5.0, 4.0), dpi=300,
+                                   shadow_sides={"right": (0.3, 1.0)}, seed=2)
+    without, _ = make_scan(specs, canvas_inches=(5.0, 4.0), dpi=300, shadow_sides={}, seed=2)
+    x0 = int(boxes[1].center[0] - boxes[1].width / 2) + 2
+    assert np.array_equal(with_shadow[200:1000, x0:x0 + 200], without[200:1000, x0:x0 + 200])
+    # The gap itself is darker.
+    assert with_shadow[200:1000, x0 - 4].mean() < without[200:1000, x0 - 4].mean() - 20
+
+
+@pytest.mark.parametrize("side", ["left", "right", "top", "bottom"])
+def test_lid_slope_makes_one_side_darker_by_the_given_levels(side):
+    flat, _ = make_scan([], canvas_inches=(4.0, 3.0), dpi=100, seed=5)
+    sloped, _ = make_scan([], canvas_inches=(4.0, 3.0), dpi=100, seed=5, lid_slope=(15.0, side))
+    change = flat.astype(np.float32).mean(axis=2) - sloped.astype(np.float32).mean(axis=2)
+    strips = {"left": (change[:, :8], change[:, -8:]), "right": (change[:, -8:], change[:, :8]),
+              "top": (change[:8], change[-8:]), "bottom": (change[-8:], change[:8])}[side]
+    assert strips[0].mean() == pytest.approx(15.0, abs=0.6)
+    assert strips[1].mean() == pytest.approx(0.0, abs=0.6)
+    # A straight ramp: halfway across, half the change.
+    middle = change[:, 196:204] if side in ("left", "right") else change[146:154]
+    assert middle.mean() == pytest.approx(7.5, abs=0.6)
+
+
+@pytest.mark.parametrize("dpi", [100, 300])
+def test_glass_edge_shadow_fades_over_its_width_in_millimeters(dpi):
+    flat, _ = make_scan([], canvas_inches=(3.0, 2.0), dpi=dpi, seed=5)
+    shaded, _ = make_scan([], canvas_inches=(3.0, 2.0), dpi=dpi, seed=5,
+                          glass_edge_shadow=("top", 12.0, 10.0))
+    change = (flat.astype(np.float32) - shaded.astype(np.float32)).mean(axis=(1, 2))
+    px_per_mm = dpi / 25.4
+    assert change[0] == pytest.approx(12.0, abs=0.7)
+    assert change[int(5.0 * px_per_mm)] == pytest.approx(6.0, abs=0.8)
+    assert np.all(np.abs(change[int(10.5 * px_per_mm):]) < 0.3)
+    # Two edges at once.
+    both, _ = make_scan([], canvas_inches=(3.0, 2.0), dpi=dpi, seed=5,
+                        glass_edge_shadow=[("top", 12.0, 10.0), ("left", 6.0, 5.0)])
+    assert flat[5, 2].mean() - both[5, 2].mean() == pytest.approx(18.0, abs=4.0)
+
+
+def test_clipped_lid_is_pure_white_and_keeps_only_a_strong_shadow():
+    from synth import CLIPPED_LID_LEVEL, real_shadow
+    spec = PhotoSpec((2.0, 2.0), (3.0, 3.0), 0.0, picture="dark")
+    pixels, boxes = make_scan([spec], canvas_inches=(4.0, 4.0), dpi=300,
+                              lid_level=CLIPPED_LID_LEVEL,
+                              shadow_sides=real_shadow("bottom", lid_level=CLIPPED_LID_LEVEL))
+    corner = pixels[:150, :150]
+    assert (corner == 255).mean() > 0.995
+    lid_below = _lid_profile(pixels, boxes[0], "bottom", 300)
+    assert 255 - lid_below[0] > 15.0      # the strong shadow still shows
+    assert 255 - _lid_profile(pixels, boxes[0], "left", 300)[0] < 3.0
+    # The usual thin line is mostly clipped away on such a lid.
+    thin, boxes = make_scan([spec], canvas_inches=(4.0, 4.0), dpi=300, shadow=0.3,
+                            lid_level=CLIPPED_LID_LEVEL)
+    assert 255 - _lid_profile(thin, boxes[0], "top", 300)[0] < 2.0
+
+
+@pytest.mark.parametrize("dpi", [150, 300])
+def test_deckled_edge_stays_inside_the_true_box_and_reaches_it(dpi):
+    """The paper edge waves inward by up to deckle_mm. Its outermost points
+    lie on the true box."""
+    spec = PhotoSpec((2.5, 2.0), (3.5, 2.5), 0.0, picture="dark", deckle_mm=1.0)
+    pixels, boxes = make_scan([spec], canvas_inches=(5.0, 4.0), dpi=dpi, shadow=False, seed=4)
+    paper = pixels.astype(np.float32).mean(axis=2) < 120
+    ys, xs = np.nonzero(paper)
+    box = boxes[0]
+    left, right = box.center[0] - box.width / 2, box.center[0] + box.width / 2
+    top, bottom = box.center[1] - box.height / 2, box.center[1] + box.height / 2
+    assert xs.min() >= left - 1 and xs.max() <= right + 1
+    assert ys.min() >= top - 1 and ys.max() <= bottom + 1
+    assert xs.min() <= left + 2 and xs.max() >= right - 2
+    assert ys.min() <= top + 2 and ys.max() >= bottom - 2
+    # Along the top side the edge moves in and out by about 1 mm.
+    first_row = paper[:, int(left) + 20:int(right) - 20].argmax(axis=0) - top
+    assert 0.6 * dpi / 25.4 <= first_row.max() <= 1.0 * dpi / 25.4 + 1.5
+    straight, _ = make_scan([PhotoSpec((2.5, 2.0), (3.5, 2.5), 0.0, picture="dark")],
+                            canvas_inches=(5.0, 4.0), dpi=dpi, shadow=False, seed=4)
+    assert not np.array_equal(straight, pixels)
+
+
+def test_closest_distance_is_the_real_gap_between_tilted_prints():
+    from synth import closest_distance_inches
+    a = PhotoSpec((2.0, 3.0), (3.5, 5.0), 0.0)
+    assert closest_distance_inches(a, PhotoSpec((5.6, 3.0), (3.5, 5.0), 0.0)) == pytest.approx(0.1)
+    # A tilt brings one corner of the second print closer.
+    tilted = PhotoSpec((5.6, 3.0), (3.5, 5.0), 2.0)
+    expected = 0.1 + 1.75 - (1.75 * math.cos(math.radians(2)) + 2.5 * math.sin(math.radians(2)))
+    assert closest_distance_inches(a, tilted) == pytest.approx(expected, abs=1e-6)
+    assert closest_distance_inches(a, PhotoSpec((5.0, 3.0), (3.5, 5.0), 0.0)) == 0.0

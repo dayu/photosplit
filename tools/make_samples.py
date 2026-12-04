@@ -747,10 +747,14 @@ def build_cases() -> list[Case]:
               Photo((4.0, 9.2), (5, 3.5), 3.0, warnings=["size"])]),
         Case("09_touching", "Two 4x6 prints that touch.",
              [Photo((3.4, 3.0), (6, 4), 3.0), Photo((4.9, 6.5), (6, 4), -4.0)],
-             allow_touch=True, outcome="doubtful",
-             doubt_reasons=["not_rectangle", "too_big"],
-             note="The two prints are found as one region. The program does not "
-                  "split them, so the number of photos found is 1, not 2."),
+             allow_touch=True, doubt_allowed=True,
+             note="The two prints touch at one corner and come out of the first "
+                  "look as one region. The gap search cuts this file along the "
+                  "lid between them, so both prints are found with no doubt. "
+                  "The same layout with other pictures or turned by 180 degrees "
+                  "comes back as one doubtful region or with a doubt on a cut "
+                  "photo, so a doubt is acceptable here. A photo without a "
+                  "doubt must be one whole print."),
         Case("10_cut_off", "A 4x6 print that hangs over the top edge of the glass, and a whole one.",
              [Photo((4.25, 1.3), (6, 4), 2.0, warnings=["size"], doubts=["touches_border"]),
               Photo((4.2, 6.5), (6, 4), -3.0)],
@@ -1174,10 +1178,12 @@ TRUTH_NOTES = {
                    "clean print of any of these sizes, also one 8x10 print alone on the "
                    "glass, is not doubtful.",
     "doubt_allowed": "Present and true on a scan where nothing in the pixels marks one "
-                     "print side. A doubt on such a scan is not an error. A photo that "
-                     "carries a doubt is not compared with the truth, because a doubt "
-                     "says that the box may be wrong. A photo without a doubt must be "
-                     "the whole print.",
+                     "print side, or where two prints touch. A doubt on such a scan is "
+                     "not an error. A photo that carries a doubt may be short by the "
+                     "part of the print that looks like the lid (its white border, its "
+                     "lid colored side) and must not reach past the paper. Prints that "
+                     "touch may come back as one doubtful region. A photo without a "
+                     "doubt must be the whole print.",
     "allow_warnings": "On a photo: warnings that may be there but need not be. extended "
                       "= a side that looks like the background was moved out to the 4x6 "
                       "or 5x7 print size.",

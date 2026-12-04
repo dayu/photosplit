@@ -15,11 +15,14 @@ from photosplit.detect import detect_photos
 from photosplit.model import PhotoBox
 import roundtrip as rt
 from synth import (PhotoSpec, _spec_corners, add_dust_specks, add_paper_scrap, add_side_shadow,
-                   make_picture, make_scan, output_order, smallest_gap_inches)
+                   make_picture, make_scan, output_order, smallest_gap_inches,
+                   visible_box_error)
 
 DPI = 150
 ANGLE_TOLERANCE = 0.5   # degrees, from the design
 EDGE_TOLERANCE = 3.0    # pixels, "within a few pixels"
+# See test_300_dpi_scan_is_fast.
+SPEED_LIMIT_RATIO = 80.0
 
 SAMPLES = Path(__file__).resolve().parent.parent / "samples"
 TRUTH = SAMPLES / "truth.json"
@@ -438,15 +441,14 @@ def test_unmeasured_edge_makes_the_photo_doubtful(monkeypatch):
 
 
 def test_photos_1_mm_apart_on_dark_are_right_or_doubtful():
-    """Closer than the 3 mm the design asks for. The facing edges lie inside
-    the zone the edge search keeps clear of a neighbor."""
+    """Closer than the 3 mm the design asks for. The edge search keeps clear
+    of a neighbor, but not on the region of the print itself, so the facing
+    edges can still be measured. Where they are not, the photo is doubtful."""
     gap = 1.0 / 25.4
     specs = [PhotoSpec((2.25, 3.3), (4, 6), 0.0), PhotoSpec((2.25 + 4 + gap, 3.3), (4, 6), 0.0)]
     pixels, truth = make_scan(specs, dpi=300, background="dark", seed=3)
     result = detect_photos(pixels, 300)
     assert len(result.photos) == 2
-    assert result.doubtful
-    assert detect.DOUBT_EDGE_NOT_MEASURED in result.photos[0].doubts
     for found, box in zip(result.photos, truth):
         assert found.doubts or corner_error(found, box) <= EDGE_TOLERANCE
 
@@ -849,14 +851,50 @@ def test_scrap_touching_a_photo_is_doubtful():
     assert_matches(result.photos[1], truth[1])
 
 
-def test_300_dpi_scan_is_fast_and_exact():
+def test_300_dpi_scan_is_exact():
     pixels, truth = make_scan(THREE_PHOTOS, dpi=300, background="light", seed=21)
-    start = time.perf_counter()
     result = detect_photos(pixels, 300)
-    seconds = time.perf_counter() - start
     assert_all_found(result, truth)
     assert not result.doubtful
-    assert seconds < 5.0
+
+
+def test_300_dpi_scan_is_fast():
+    """Detection on a 300 dpi scan of the whole glass takes a few seconds.
+
+    A fixed limit in seconds fails when the machine is busy with other
+    work, and the test suite itself runs many tests at once. So this test
+    counts processor time of one thread, not clock time, and compares it
+    with a fixed piece of work of the same kind that is timed right next
+    to it. Both slow down by about the same amount on a busy machine.
+    Measured on 2026-12-02: detection takes 20 to 25 times the reference,
+    alone and with every core busy. The limit is 80, a little over three
+    times that.
+    """
+    pixels, _ = make_scan(THREE_PHOTOS, dpi=300, background="light", seed=21)
+
+    def reference() -> float:
+        rng = np.random.default_rng(0)
+        noise = rng.integers(0, 255, pixels.shape, dtype=np.uint8)
+        start = time.process_time()
+        cv2.GaussianBlur(noise, (0, 0), 3.0)
+        cv2.cvtColor(noise, cv2.COLOR_RGB2LAB)
+        cv2.resize(noise, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+        return time.process_time() - start
+
+    threads = cv2.getNumThreads()
+    cv2.setNumThreads(1)
+    try:
+        reference()  # first call pays for caches
+        scan_times, reference_times = [], []
+        for _ in range(2):
+            start = time.process_time()
+            detect_photos(pixels, 300)
+            scan_times.append(time.process_time() - start)
+            reference_times.append(reference())
+    finally:
+        cv2.setNumThreads(threads)
+    ratio = min(scan_times) / min(reference_times)
+    assert ratio < SPEED_LIMIT_RATIO, (scan_times, reference_times)
 
 
 def test_input_is_not_changed():
@@ -989,6 +1027,10 @@ def test_deep_dark_bars_on_all_four_edges_make_the_scan_doubtful(depth_mm):
 
     The whole lid, with both prints on it, is then one light region with
     four straight sides. It must not pass as one large print.
+
+    Bars of 3 mm cover half of the band lines. The lid then covers more
+    of the scan than the bar color and is the background, so both prints
+    are found. That result is right and needs no doubt.
     """
     dpi = 150
     specs = [PhotoSpec((4.25, 3.2), (6.0, 4.0), 2.0), PhotoSpec((4.25, 8.4), (7.0, 5.0), -3.0)]
@@ -996,6 +1038,9 @@ def test_deep_dark_bars_on_all_four_edges_make_the_scan_doubtful(depth_mm):
     width = int(round(depth_mm * dpi / MM))
     barred = with_bars(pixels, [(edge, width, 20) for edge in ("top", "bottom", "left", "right")])
     result = detect_photos(barred, dpi)
+    if len(result.photos) == len(truth) and not result.doubtful:
+        assert_all_found(result, truth)
+        return
     assert result.doubtful
     if len(result.photos) == 1:
         assert detect.DOUBT_TOO_BIG in result.photos[0].doubts
@@ -1407,6 +1452,24 @@ def _truth_box(photo: dict) -> PhotoBox:
                     height=photo["height"], angle=photo["angle"])
 
 
+def _lost_and_extra(found: PhotoBox, truth: PhotoBox, shape) -> tuple[float, float]:
+    """How far the print reaches outside the found box, and the box outside
+    the print, in pixels. Only the parts on the scan count."""
+    from judge import outside_distance, visible_polygon
+    paper = visible_polygon(truth.corners(), shape)
+    box = visible_polygon(found.corners(), shape)
+    return outside_distance(paper, box), outside_distance(box, paper)
+
+
+def test_lost_and_extra_of_a_short_box():
+    truth = PhotoBox((500.0, 400.0), 600.0, 400.0, 0.0)
+    short = PhotoBox((510.0, 400.0), 580.0, 400.0, 0.0)   # 20 px missing on the left
+    lost, extra = _lost_and_extra(short, truth, (800, 1000))
+    assert lost == pytest.approx(20.0, abs=0.01) and extra == pytest.approx(0.0, abs=0.01)
+    lost, extra = _lost_and_extra(truth, short, (800, 1000))
+    assert lost == pytest.approx(0.0, abs=0.01) and extra == pytest.approx(20.0, abs=0.01)
+
+
 @pytest.mark.skipif(not TRUTH.is_file(), reason="samples/truth.json is absent")
 @pytest.mark.parametrize("scan", _sample_scans(), ids=lambda s: s["file"])
 def test_sample_scan(scan):
@@ -1433,9 +1496,26 @@ def test_sample_scan(scan):
         # is not compared with the truth.
         doubt_allowed = bool(expect.get("doubt_allowed"))
         assert doubt_allowed or not result.doubtful, all_doubts
+        if doubt_allowed and result.doubtful and len(result.photos) != len(truth):
+            # Prints that touch may come back as one doubtful region. Every
+            # photo that is not one whole print must then carry a doubt.
+            for found in result.photos:
+                full_size = any(corner_error(found, _truth_box(p)) <= tolerance for p in truth)
+                assert full_size or found.doubts, found
+            return
         assert len(result.photos) == len(truth)
         for found, photo in zip(result.photos, truth):
             if found.doubts:
+                # The doubt excuses only the part of the print that looks
+                # like the lid: its white border and its lid colored side.
+                # The box may be short by that much and no more, and it
+                # may not reach past the paper.
+                hidden = (photo.get("white_border_inches", 0.0)
+                          + photo.get("background_colored_depth_inches", 0.0)) * scan["true_dpi"]
+                box = _truth_box(photo)
+                lost, extra = _lost_and_extra(found, box, image.pixels.shape)
+                assert lost <= hidden + tolerance, (found, box)
+                assert extra <= tolerance, (found, box)
                 continue
             # A few photos hide their own paper edge and have a wider limit.
             limit = photo.get("edge_limit_px", EDGE_TOLERANCE) * tolerance / EDGE_TOLERANCE
@@ -1461,6 +1541,11 @@ def test_sample_scan(scan):
                 for reason in photo["expect_doubts"]:
                     assert DOUBT_TEXT[reason] in found.doubts
                 assert found.touches_border == photo["touches_border"]
+                if photo["expect_doubts"] == ["touches_border"]:
+                    # A print that runs off the glass: the part on the glass
+                    # is found.
+                    error = visible_box_error(found, _truth_box(photo), image.pixels.shape)
+                    assert error <= tolerance, (found, photo)
             else:
                 assert_matches(found, _truth_box(photo), tolerance)
                 assert found.doubts == []

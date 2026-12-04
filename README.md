@@ -73,7 +73,8 @@ Accepted files are JPEG (`.jpg`, `.jpeg`), PNG (`.png`) and TIFF (`.tif`,
 - Close the lid. A white or light gray lid is what the program is tuned for.
   A dark background also works.
 - Leave a gap of about 3 mm or more between photos, and between each photo
-  and the edge of the glass. Photos that touch come back as one.
+  and the edge of the glass when possible. On a white or light gray lid,
+  the program also looks for narrow gaps and visible seams between prints.
 - A small tilt is fine. Under 20 degrees is normal.
 
 ### What you get
@@ -95,9 +96,9 @@ Running again overwrites files with the same names.
 
 Each photo is straightened. The program measures how far the photo is tilted
 on the glass (up to 45 degrees either way) and turns it back by that angle,
-so the saved photo has level sides. The crop follows the photo's own edge, so
-nothing on the photo is cut off, including a white print border. A tilt over
-20 degrees is still corrected, but gets a warning.
+so the saved photo has level sides. The crop follows the paper edge,
+including a white border when its edge is visible. A tilt over 20 degrees
+is still corrected, but gets a warning.
 
 The program does not know which way up a picture is, only where the paper
 edges are. A photo placed on its side or upside down comes out level but
@@ -214,13 +215,21 @@ The page warns you first if you have fixes that are not saved.
 
 ## Limits
 
-- Photos that touch or overlap are not split apart.
+- With tightly packed prints, check the preview. A faint seam can leave two
+  prints in one box, and a white paper border can blend into the lid. A pair
+  touching edge to edge can look like one print even in a green box.
+  Overlapping photos may need manual boxes.
+- Two prints with a very thin gap between them (about 1 mm or less), whose
+  outline together is the size of one print, often come out red when both
+  are right. The scan does not show whether they are one photo or two.
+- Weak cases on a white lid: white borders thinner than about 3 mm, and
+  pale skies on prints that run off the glass. Part of the border or the
+  sky can be cut off without a red box.
 - Photos are not turned upright. A sideways photo stays sideways.
 - Only the first page of a multi-page TIFF is read.
-- The program has been tested on simulated scans and on six real scans from
-  public sources. Some of its settings will need adjusting once it has been
-  run on more real scanners. `DESIGN.md` describes every rule it follows and
-  the known cases where it gets things wrong.
+- Testing covers simulated scans, six public scans, and two tightly packed
+  white-lid scans. `DESIGN.md` describes the detection rules, measured
+  accuracy, and known failure cases.
 
 ## Development
 
@@ -243,7 +252,12 @@ uv run python tools/check_samples.py --out out
 ```
 
 `tools/random_clean.py` runs the program on random generated scans and
-counts photos it got wrong.
+counts photos it got wrong. `tools/check_packed.py` builds fake scans of
+prints that lie close together and checks every box against the truth
+(`fake`, about 3,800 scans; `fake --full`, about 28,000), and checks
+changed copies of the real packed scans (`real`). `tools/check_gap_grid.py`
+runs the program and the gap-grid prototype in `tools/gap_grid_prototype.py`
+on the same fake and real scans with the same pass rule.
 
 The source is in `src/photosplit/`:
 

@@ -161,9 +161,69 @@ def extended(photo: PhotoBox) -> list[str]:
     return [w for w in photo.warnings if "extended" in w]
 
 
+# The cases of this file where the print came back short under a doubt on
+# 2026-12-02 (41 of 246 checks; the loss is the depth of the lid colored
+# band, 2 to 22 mm). Every other case came back whole. "Whole or doubtful"
+# alone would also pass if all of them turned doubtful and short, so a case
+# that is not listed here must be whole. When a listed case comes back
+# whole, take it off the list. A case is named as pytest names it.
+SHORT_UNDER_A_DOUBT = {
+    "test_backing_colored_band_on_a_dark_background_is_never_lost_without_a_doubt": {
+        "size10-right-slanted-3-150", "size12-left-straight-3-150", "size13-left-straight-8-150",
+        "size14-left-straight-20-150", "size15-left-wavy-3-150", "size16-left-slanted-3-150",
+        "size17-left-gradient-3-150", "size21-bottom-wavy-3-150", "size22-bottom-slanted-3-150",
+        "size28-left-straight-8-300", "size29-left-wavy-3-300", "size3-top-wavy-3-150",
+        "size4-top-slanted-3-150", "size9-right-wavy-3-150"},
+    "test_band_with_patches_on_the_opposite_side_does_not_stop_the_program": {
+        "size2-band2-patch2-0.02-False-150-500101081"},
+    "test_bands_on_two_neighboring_sides_with_a_shadow_line": {
+        "faint-depths1-sides0", "faint-depths1-sides2"},
+    "test_bands_on_two_neighboring_sides_without_a_shadow_line": {
+        "sides0-depths0", "sides1-depths1", "sides3-depths3", "sides4-depths4"},
+    "test_bands_on_two_opposite_sides": {
+        "absent-depths0-sides1", "absent-depths1-sides1", "absent-depths2-sides1",
+        "faint-depths1-sides0"},
+    "test_bands_on_two_opposite_sides_are_not_put_on_one_side": {
+        "size0-bands0--4.38-200-85-True-200200981", "size1-bands1--11.64-150-85-False-200200269",
+        "size2-bands2--3.98-200-85-False-200202084"},
+    "test_even_fade_into_a_dark_background_is_not_a_paper_edge": {"size0-left"},
+    "test_lid_colored_band_on_a_metric_print": {
+        "10x15-bottom-5-absent-150", "13x18-bottom-5-absent-150"},
+    "test_lid_colored_band_on_one_side": {
+        "150-size10-left-3-absent-0.0", "150-size18-top-5-absent-0.0",
+        "150-size26-left-5-absent-2.0", "150-size42-left-7-absent--7.0",
+        "150-size58-left-12-absent-0.0"},
+    "test_no_shadow_is_read_where_none_was_drawn": {"1-75"},
+    "test_patches_on_the_opposite_side_do_not_get_the_extension": {
+        "size0-band0-patch0-7.84-150-75-True-500100101",
+        "size1-band1-patch1-3.76-200-75-False-500100110",
+        "size2-band2-patch2-12.87-150-95-False-500100449"},
+}
+_running = {"test": None}
+
+
+@pytest.fixture(autouse=True)
+def _remember_the_running_test(request):
+    _running["test"] = request.node.name
+    yield
+    _running["test"] = None
+
+
+def assert_doubt_is_expected(photo: PhotoBox, truth: PhotoBox, dpi, limit_mm: float) -> None:
+    """A print that is short under a doubt must be a listed case."""
+    loss = side_loss_mm(photo, truth, dpi)
+    name = _running["test"]
+    if name is None or max(abs(x) for x in loss.values()) <= limit_mm:
+        return
+    function, _, case = name.partition("[")
+    assert case.rstrip("]") in SHORT_UNDER_A_DOUBT.get(function, ()), (
+        "this case came back whole before and is now short under a doubt", loss, photo.doubts)
+
+
 def assert_full_or_doubtful(photo: PhotoBox, truth: PhotoBox, dpi):
     """The rule of this file: never a clean result with a part missing."""
     if photo.doubts:
+        assert_doubt_is_expected(photo, truth, dpi, FULL_MM)
         return
     loss = side_loss_mm(photo, truth, dpi)
     assert max(abs(x) for x in loss.values()) <= FULL_MM, (loss, photo.warnings)
@@ -308,6 +368,7 @@ def shaped_band_scan(size, bands, tilt, dpi, *, shadow=True, background="light",
 def assert_no_silent_fault(photo: PhotoBox, truth: PhotoBox, dpi, limit_mm=1.5):
     """Without a doubt, no side may lose the print or reach past the paper."""
     if photo.doubts:
+        assert_doubt_is_expected(photo, truth, dpi, limit_mm)
         return
     loss = side_loss_mm(photo, truth, dpi)
     assert max(abs(x) for x in loss.values()) <= limit_mm, (loss, photo.warnings)
@@ -671,21 +732,16 @@ def test_print_of_an_unlisted_size_with_no_line_around_it_is_left_alone():
         assert_left_alone(only_photo(pixels, dpi), truth, dpi, [detect.WARN_SIZE])
 
 
-KNOWN_GAP = pytest.mark.xfail(strict=True, reason="known gap: the box is short in both "
-                              "directions and no line shows where the paper ends, so it "
-                              "looks the same as a smaller print")
-
-
 @pytest.mark.parametrize("sides, depths", [
     (("top", "left"), (5, 5)), (("bottom", "right"), (5, 5)), (("top", "right"), (5, 5)),
     (("top", "left"), (3, 7)),
     (("bottom", "right"), (3, 7)), (("top", "right"), (3, 7)),
-    pytest.param(("top", "left"), (12, 5), marks=KNOWN_GAP),
+    (("top", "left"), (12, 5)),
     (("bottom", "right"), (12, 5)),
     (("top", "right"), (12, 5)),
 ])
 def test_bands_on_two_neighboring_sides_without_a_shadow_line(sides, depths):
-    """Eight of these nine come back full or doubtful. One is lost with no doubt."""
+    """All nine come back full or doubtful."""
     dpi, size = 150, (6, 4)
     picture = band_picture(size, dpi, dict(zip(sides, depths)), seed=3)
     pixels, truth = one_print_scan(picture, size, 2.0, dpi, shadow=False, seed=3)
@@ -864,19 +920,20 @@ def test_seam_check_counts_only_lines_that_can_be_the_background():
 
 
 def joined_scan(a, b, gap_mm, background, dpi=150, seed=1):
-    """Two prints side by side, gap_mm apart. Returns the pixels."""
+    """Return the pixels and true boxes for two prints side by side, gap_mm apart."""
     gap = gap_mm / MM
     canvas = (a[0] + b[0] + gap + 1.6, max(a[1], b[1]) + 1.6)
     specs = [PhotoSpec((0.8 + a[0] / 2, canvas[1] / 2), a, 0.0),
              PhotoSpec((0.8 + a[0] + gap + b[0] / 2, canvas[1] / 2), b, 0.0)]
-    return make_scan(specs, canvas_inches=canvas, dpi=dpi, background=background, seed=seed)[0]
+    return make_scan(specs, canvas_inches=canvas, dpi=dpi, background=background, seed=seed)
 
 
 @pytest.mark.parametrize("background", ["light", "dark"])
 @pytest.mark.parametrize("pair", [((4, 6), (4, 6)), ((5, 7), (5, 7)), ((6, 4), (6, 4))])
 def test_two_touching_4x6_or_5x7_prints_are_still_doubtful(background, pair):
     """6x8, 7x10 and 4x12 inches are the sizes of two known prints side by side."""
-    result = detect_photos(joined_scan(*pair, 0.0, background), 150)
+    pixels, _ = joined_scan(*pair, 0.0, background)
+    result = detect_photos(pixels, 150)
     assert len(result.photos) == 1
     assert detect.DOUBT_TOO_BIG in result.photos[0].doubts
 
@@ -884,12 +941,22 @@ def test_two_touching_4x6_or_5x7_prints_are_still_doubtful(background, pair):
 @pytest.mark.parametrize("background", ["light", "dark"])
 @pytest.mark.parametrize("pair", [((5, 5), (5, 5)), ((5, 3.5), (5, 3.5)), ((7, 5), (5, 5))])
 @pytest.mark.parametrize("gap_mm", [0.3, 0.6])
-def test_two_prints_of_other_sizes_with_a_hairline_gap_are_doubtful(background, pair, gap_mm):
-    """The thin line between the two prints shows that this is not one print."""
-    result = detect_photos(joined_scan(*pair, gap_mm, background), 150)
-    assert result.doubtful
-    if len(result.photos) == 1:
-        assert detect.DOUBT_TOO_BIG in result.photos[0].doubts
+def test_hairline_gap_splits_two_prints_or_flags_the_joined_region(background, pair, gap_mm):
+    """The thin line between the two prints shows that this is not one print.
+
+    Either the prints are cut apart along that line, each with its own print
+    size, or the one region is doubtful.
+    """
+    pixels, truth = joined_scan(*pair, gap_mm, background)
+    result = detect_photos(pixels, 150)
+    if len(result.photos) == 2:
+        for photo, expected in zip(result.photos, truth):
+            # Half a millimeter. 1.5 px (0.25 mm) was measured.
+            error = np.linalg.norm(photo.corners() - expected.corners(), axis=1).max()
+            assert error <= 0.5 * 150 / MM
+        return
+    assert len(result.photos) == 1
+    assert detect.DOUBT_TOO_BIG in result.photos[0].doubts
 
 
 # ---------------------------------------------------------------------------
@@ -971,7 +1038,8 @@ def test_single_8x10_print_without_a_resolution_is_not_doubtful(background):
     assert result.photos[0].doubts == []
     assert result.photos[0].warnings == [detect.WARN_SIZE_SKIPPED]
     # Two 4x6 prints that touch still are, by the ratio of the sides.
-    result = detect_photos(joined_scan((4, 6), (4, 6), 0.0, background), None)
+    pixels, _ = joined_scan((4, 6), (4, 6), 0.0, background)
+    result = detect_photos(pixels, None)
     assert len(result.photos) == 1
     assert result.photos[0].doubts == [detect.DOUBT_TOO_BIG_NO_DPI]
 

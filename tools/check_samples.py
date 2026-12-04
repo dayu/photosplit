@@ -159,7 +159,10 @@ def check_scan(scan: dict, samples: Path, out: Path) -> tuple[list[str], list[st
     worst_angle = worst_edge = None
     worst_content = None
     compare = outcome == "ok" or (outcome == "doubtful" and len(result.photos) == len(truth))
-    if outcome == "ok" and len(result.photos) != len(truth):
+    if outcome == "ok" and doubt_allowed and result.doubtful and len(result.photos) != len(truth):
+        # Prints that touch came back as one doubtful region.
+        compare = False
+    elif outcome == "ok" and len(result.photos) != len(truth):
         problems.append(f"found {len(result.photos)} photos, expected {len(truth)}")
         compare = False
     if compare:

@@ -17,17 +17,27 @@ Where the limits lie (measured, and fixed by the tests below):
 
 - Brightness, a band 8 mm deep along a side of a 4x6 or 5x7 print: 1 level
   is found at 150, 300 and 600 dpi, in an uncompressed scan and in a JPEG
-  file of quality 90. Half a level is found at 300 and 600 dpi and is at the
-  limit at 150 dpi, where the print comes back doubtful instead.
-- A band must be about 4 mm deep at 150 dpi and about 2.3 mm at 300 dpi.
+  file of quality 90. Half a level is at the limit: the print comes back
+  whole in most scans at 300 and 600 dpi and in about a third at 150 dpi,
+  and doubtful in the others.
+- A band of 1 level must be about 3 mm deep. A band of 2 mm is doubtful.
   Closer to the measured side lie its shadow and the ripples of a JPEG
-  file. A shallower band on a 4x6 or 5x7 print is doubtful.
+  file.
 - With nothing to see at all (the bare lid itself) the print is doubtful.
+- A color cast of 1.5 levels and a band with no grain are found. A band
+  with more grain than the lid (1 to 2 levels) is at the limit.
 - A dark print on a dark backing with no detail of its own is found from 2
   levels at 150 dpi and from 1 level at 300 dpi.
 - JPEG quality 70 stores the lid in stairs of more than one level. The
-  measured spread grows with them, so small differences are not seen there.
-  The tests only ask that clean scans stay clean at that quality.
+  measured spread grows with them, so a band of 1 level is doubtful in
+  about one scan in ten there. A band of 2 levels is found.
+
+These limits were measured on 2026-12-02 on 1338 scans (two print sizes,
+five seeds, every side). In none of them did a print come back short with
+no doubt. Where every scan came back whole, the tests below ask for the
+whole print and no doubt, within half a millimeter (the largest error
+measured was 0.25 mm; 0.64 mm at JPEG quality 70, which keeps 1 mm). Where
+the result is at the limit, they ask for "whole or doubtful".
 """
 
 from __future__ import annotations
@@ -187,10 +197,10 @@ def only_photo(pixels, dpi) -> PhotoBox:
     return result.photos[0]
 
 
-def assert_full_without_doubt(photo: PhotoBox, truth: PhotoBox, dpi):
+def assert_full_without_doubt(photo: PhotoBox, truth: PhotoBox, dpi, limit_mm: float = FULL_MM):
     loss = side_loss_mm(photo, truth, dpi)
     assert photo.doubts == [], (photo.doubts, loss)
-    assert max(abs(x) for x in loss.values()) <= FULL_MM, loss
+    assert max(abs(x) for x in loss.values()) <= limit_mm, loss
 
 
 def assert_full_or_doubtful(photo: PhotoBox, truth: PhotoBox, dpi):
@@ -237,3 +247,137 @@ def test_wide_soft_shadow_does_not_grow_the_box(dpi, size):
         error = max(np.min(np.linalg.norm(box.corners() - c, axis=1)) for c in photo.corners())
         assert error <= 0.5 / 25.4 * dpi, (photo, error)
         assert photo.doubts == []
+
+
+# ---------------------------------------------------------------------------
+# A part of the print that differs from the lid by a level or two
+# ---------------------------------------------------------------------------
+
+SEEDS = (1, 2, 3)
+PRINTS = [(6, 4), (5, 7)]
+TIGHT_MM = 0.5    # see the text at the top: the measured error is 0.25 mm
+
+
+def side_for(*numbers) -> str:
+    """A side of the print, so that the cases of a test cover all four."""
+    return SIDES[int(sum(numbers)) % 4]
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+@pytest.mark.parametrize("quality", [None, 90])
+@pytest.mark.parametrize("dpi", [150, 300])
+@pytest.mark.parametrize("size", PRINTS)
+def test_band_one_level_brighter_than_the_lid_belongs_to_the_print(size, dpi, quality, seed):
+    side = side_for(seed, dpi // 150, size[0], 0 if quality is None else 1)
+    pixels, truth = band_scan(size, dpi, {side: 8.0}, "brightness", 1.0, quality=quality,
+                              seed=seed)
+    assert_full_without_doubt(only_photo(pixels, dpi), truth, dpi, TIGHT_MM)
+
+
+@pytest.mark.parametrize("side, quality", [("top", None), ("left", 90)])
+def test_band_one_level_brighter_than_the_lid_at_600_dpi(side, quality):
+    pixels, truth = band_scan((6, 4), 600, {side: 8.0}, "brightness", 1.0, quality=quality,
+                              seed=1)
+    assert_full_without_doubt(only_photo(pixels, 600), truth, 600, TIGHT_MM)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+@pytest.mark.parametrize("quality", [None, 90, 70])
+@pytest.mark.parametrize("dpi", [150, 300])
+def test_band_two_levels_brighter_is_found_in_a_jpeg_file_too(dpi, quality, seed):
+    size = PRINTS[seed % 2]
+    side = side_for(seed, dpi // 150, 0 if quality is None else quality)
+    pixels, truth = band_scan(size, dpi, {side: 8.0}, "brightness", 2.0, quality=quality,
+                              seed=seed)
+    limit = FULL_MM if quality == 70 else TIGHT_MM
+    assert_full_without_doubt(only_photo(pixels, dpi), truth, dpi, limit)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+@pytest.mark.parametrize("depth_mm", [3.0, 4.0])
+@pytest.mark.parametrize("dpi", [150, 300])
+def test_band_three_millimeters_deep_is_enough(dpi, depth_mm, seed):
+    size = PRINTS[seed % 2]
+    side = side_for(seed, dpi // 150, depth_mm)
+    pixels, truth = band_scan(size, dpi, {side: depth_mm}, "brightness", 1.0, seed=seed)
+    assert_full_without_doubt(only_photo(pixels, dpi), truth, dpi, TIGHT_MM)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+@pytest.mark.parametrize("kind, amount", [("cast", 1.5), ("smooth", 0.0)])
+@pytest.mark.parametrize("dpi", [150, 300])
+def test_band_with_a_color_cast_or_no_grain_belongs_to_the_print(dpi, kind, amount, seed):
+    size = PRINTS[seed % 2]
+    side = side_for(seed, dpi // 150, len(kind))
+    pixels, truth = band_scan(size, dpi, {side: 8.0}, kind, amount, seed=seed)
+    assert_full_without_doubt(only_photo(pixels, dpi), truth, dpi, TIGHT_MM)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+@pytest.mark.parametrize("amount, quality", [(1.0, None), (2.0, None), (2.0, 90), (2.0, 70)])
+@pytest.mark.parametrize("dpi", [150, 300])
+def test_white_border_a_level_or_two_off_the_lid_is_kept(dpi, amount, quality, seed):
+    """The border is the lid plus 1 or 2 levels, with no shadow line. The
+    crop must keep it."""
+    pixels, truth = border_scan(PRINTS[seed % 2], dpi, amount, quality=quality, seed=seed)
+    limit = FULL_MM if quality == 70 else TIGHT_MM
+    assert_full_without_doubt(only_photo(pixels, dpi), truth, dpi, limit)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+@pytest.mark.parametrize("quality", [None, 90, 70])
+@pytest.mark.parametrize("dpi", [150, 300])
+def test_plain_print_with_no_shadow_line_stays_clean(dpi, quality, seed):
+    """Nothing here is close to the lid. JPEG ripples must not raise a doubt."""
+    pixels, truth, _ = one_print(PRINTS[seed % 2], dpi, seed=seed)
+    photo = only_photo(finish(pixels, quality), dpi)
+    assert_full_without_doubt(photo, truth, dpi, TIGHT_MM)
+
+
+# At the limit: the whole print or a doubt, never a short print with no doubt.
+AT_THE_LIMIT = [
+    # kind, amount, depth of the band in mm, JPEG quality
+    ("brightness", 0.5, 8.0, None),   # half a level
+    ("brightness", 0.5, 8.0, 90),
+    ("brightness", 1.0, 8.0, 70),     # one level under the stairs of quality 70
+    ("brightness", 1.0, 2.0, None),   # a shallow band
+    ("brightness", 0.0, 8.0, None),   # the bare lid itself: nothing to see
+    ("grain", 1.0, 8.0, None),
+    ("grain", 2.0, 8.0, None),
+]
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+@pytest.mark.parametrize("kind, amount, depth_mm, quality", AT_THE_LIMIT)
+@pytest.mark.parametrize("dpi", [150, 300])
+def test_band_at_the_limit_is_whole_or_doubtful(dpi, kind, amount, depth_mm, quality, seed):
+    size = PRINTS[seed % 2]
+    side = side_for(seed, dpi // 150, depth_mm)
+    pixels, truth = band_scan(size, dpi, {side: depth_mm}, kind, amount, quality=quality,
+                              seed=seed)
+    photo = only_photo(pixels, dpi)
+    assert_full_or_doubtful(photo, truth, dpi)
+    if photo.doubts:
+        # The doubt excuses the band and nothing else: the other three
+        # sides are plain to see, and the box does not reach past the paper.
+        loss = side_loss_mm(photo, truth, dpi)
+        assert loss[side] <= depth_mm + FULL_MM, loss
+        assert all(abs(loss[other]) <= FULL_MM for other in SIDES if other != side), loss
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_print_with_nothing_to_see_along_a_side_is_never_clean_and_short(seed):
+    """The band is the bare lid of the same scan. No pixel and no area
+    shows where the paper ends, so the program cannot know. It must say so
+    or give the whole print."""
+    size = PRINTS[seed % 2]
+    side = side_for(seed)
+    pixels, truth = band_scan(size, 300, {side: 8.0}, "brightness", 0.0, quality=90, seed=seed)
+    assert_full_or_doubtful(only_photo(pixels, 300), truth, 300)
+
+
+@pytest.mark.parametrize("dpi, amount", [(150, 2.0), (300, 1.0), (300, 2.0)])
+@pytest.mark.parametrize("seed", SEEDS[:2])
+def test_dark_print_with_no_detail_on_a_dark_backing(dpi, amount, seed):
+    pixels, truth = dark_print_scan(PRINTS[seed % 2], dpi, "brightness", amount, seed=seed)
+    assert_full_without_doubt(only_photo(pixels, dpi), truth, dpi, TIGHT_MM)

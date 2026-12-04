@@ -20,7 +20,7 @@ from photosplit.imagefile import (
     file_format,
     read_image,
 )
-from photosplit.model import DetectResult, PhotoBox
+from photosplit.model import MAX_SCAN_INCHES, DetectResult, PhotoBox
 from photosplit.save import write_scan_outputs
 
 EXIT_OK = 0
@@ -31,10 +31,7 @@ DEFAULT_OUTPUT_NAME = "out"
 PREVIEW_FOLDER_NAME = "preview"
 
 # A resolution value in a file is not used when it would make the scan
-# longer than this many inches. The glass of an A3 scanner is 16.5 inches
-# long. Programs that do not know the resolution often write 72 or 96,
-# which makes a scan of 3510 pixels 49 or 37 inches long.
-MAX_SCAN_INCHES = 18.0
+# longer than MAX_SCAN_INCHES (see model.py).
 
 # Two resolution values in a file that differ by at most this share of the
 # larger one are taken as one value, the one across. A file can record

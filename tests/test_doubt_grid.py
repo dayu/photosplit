@@ -113,3 +113,27 @@ def test_parted_needs_the_gap_between_the_two_pairs():
     assert detect._parted([(boxes[(0, 1)], boxes[(0, 0)])], top, bottom)
     assert not detect._parted([(boxes[(0, 0)], boxes[(1, 0)])], top, bottom)
     assert not detect._parted([], top, bottom)
+
+
+@pytest.mark.parametrize("height, expected", [(303, True), (302, False), (301, False)])
+@pytest.mark.parametrize("portrait", [False, True])
+def test_measured_strip_and_strict_whole_print_aspect(monkeypatch, height, expected, portrait):
+    # The enclosing rectangle is 604 x height, including the 4 px strip.
+    boxes = grid(2, 1, size=(300, height), gap=4)
+    if portrait:
+        for part in boxes.values():
+            part.center = part.center[::-1]
+            part.width, part.height = part.height, part.width
+    doubted = run(monkeypatch, boxes, {})
+    assert all(doubt == expected for doubt in doubted.values())
+
+
+def test_clipped_pair_cannot_exclude_one_sheet_by_aspect(monkeypatch):
+    boxes = grid(2, 1, size=(300, 240), gap=4)
+    boxes[(0, 0)].touches_border = True
+    assert all(run(monkeypatch, boxes, {}).values())
+
+
+def test_wide_uncertain_strip_can_hide_a_missed_paper_edge(monkeypatch):
+    boxes = grid(2, 1, size=(300, 240), gap=16)
+    assert all(run(monkeypatch, boxes, {}).values())

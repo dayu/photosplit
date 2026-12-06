@@ -70,7 +70,7 @@ class Detect:
         self.ignored = ignored_small_regions
         self.calls: list[float | None] = []
 
-    def __call__(self, pixels, dpi):
+    def __call__(self, pixels, dpi, *, pixel_height=1.0):
         self.calls.append(dpi)
         photos = self.photos
         if photos is None:

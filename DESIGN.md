@@ -244,7 +244,18 @@ could be a scanner bar and contributes no length. A strip crossing from
 one border to a different border counts, even if the prints cover all
 four corners. Only such a crossing strip can overturn an even band
 estimate. A line contained in a single photo is insufficient evidence to
-change the lid color for the whole scan.
+change the lid color for the whole scan. During recovery of a previously
+joined region the same holds for the color of the thin bright lines when the band holds an even group of lines of its
+own, such as the lid strip along one scan edge, and the bright color is
+further from gray than two lid colors may differ (8 levels): only lines
+that cross from one border to another count for it. On
+`packed_touch_a.jpg` at 300 dots per inch, a striped picture gave ten
+parallel pink lines 3 to 20 mm apart inside one print, 463 mm in all,
+against 272 mm of lid lines, and the pink became the lid. A white or gray
+bright color, such as a paper-white collage divider, is weighed as
+before: limited to crossing lines, the divider of a 5x7 collage beside
+other prints lost to the lid color, and then, 16 levels from the lid,
+cut the collage in two.
 
 When the gap evidence replaces the edge estimate, the detector measures
 the lid color and its spread inside strips with two verified paper edges.
@@ -395,6 +406,168 @@ the 0.35 mm limit at the tips (it moves boxes by up to 1 mm) or the 4 mm
 allowance in `_seam_side`. The reach of the strip comes from
 `GAP_FOLLOW_DRIFT_MM` and `SHADOW_MAX_MM`, so a change to either one also
 changes the seam fit: with a reach of 3 mm, 6 seam scans were lost.
+
+Cuts carried on where prints touch. Two columns of prints are often
+parted by one straight cut, and along part of it the papers touch, or
+leave a strip of lid about 1 mm wide that lies in the shade of both
+paper edges. On `packed_touch_a.jpg` and `packed_touch_b.jpg` such a
+strip is 21 to 27 levels darker than the lid, so it is not lid, and it
+is too wide for the seam test, which compares pixels 0.25 mm away. The
+gap line then stops where that stretch begins, and two prints stay one
+photo. If one region may contain multiple prints and at least two other
+regions have no indication of a join, the detector tries the separation
+again. In this pass each end of a gap line at least 1.6 inches long is
+followed on straight ahead (`_continued_cuts`, `_walk_on`).
+
+A walk starts only from a line that starts at a gap: its other end lies
+within 4 mm (the 3 mm a gap may drift and the 1 mm of an edge and its
+shadow) of the scan border, of open lid that reaches the scan border, or
+of another gap line at 30 degrees or more to it (`_anchored`). A pale
+stripe in one picture ends inside the picture at both ends, and so do
+the stripes beside it. A walk does not start from a line that runs past
+a gap or seam that crosses it, or from a tip that lies in such a gap:
+past that gap lies another print, and the line may have run on into its
+picture along a horizon or a pale edge that lines up with the gap. A
+line crosses when lines reach at least 5 mm to both sides of it at one
+place; the test uses the angle of each line, so a slanted gap counts too
+(`_crossings`).
+
+The walk passes over openings onto the lid no longer than a gap is wide
+(10 mm), where rounded corners meet, and over gap lines that end on it
+from one side, as the gaps between the prints of one column do. It ends
+at the scan edge, at a longer opening (the open lid around the prints),
+at a gap of lid that crosses its way, or at a gap line on the same
+straight line, within the 3 mm a gap may drift. The open lid is looked
+for within those 3 mm on each side: the line is measured on its own
+length only, and a slight error of its angle grows on the way. Without
+that, a turned or mirrored copy of `packed_touch_b.jpg` walked on 1.7 mm
+inside one print, past the corner of the print beside it. The stretch
+becomes a gap line when all of these hold:
+
+- A paper edge shows along at least 75% of it: there the line is narrow
+  lid (open lid, or a large pale area of a picture, shows no edge), or
+  the strongest change in color across the line, between pixels 0.5 mm
+  to each side and within 3 mm of the line, is at least 8 levels (the
+  smallest seam step) and lies on one straight line, within the 1 mm of
+  a paper edge and its shadow. That edge starts within 2 mm of the end
+  of the gap line and runs at most 3 degrees off it: the angle of a gap
+  line is measured on its own length only and may be off by a degree or
+  two, but the side of a pale block in a picture lies at any angle.
+  Where a picture runs on across the line, the strongest change lies
+  anywhere. A sharp edge gives the same change at every offset within
+  0.5 mm of it, so the edge is placed in the middle of those offsets,
+  the same from either side.
+- Its far end is held: by a gap line on the same straight line, by a gap
+  of lid that crosses it, or by a corner of the outline. At a corner the
+  lid shows past the end on one side of the line, and on the other side
+  the paper goes on with no lid across it from 2 mm before the end to
+  2 mm past it, 2.5 and 5 mm from the line: one print ends there and the
+  print beside it goes on.
+- Prints on both sides of the cut end on it, at places more than 4 mm
+  apart (`_staggered`). Where two columns of prints touch, each column
+  shows where its own prints end: a gap line between two of its prints
+  ends on the cut from that side, within 4 mm of it, anywhere from just
+  past the start of the line walked from to 4 mm past the far end; or
+  the outline turns where one print ends at the open lid, at the far
+  end or at the start of the line walked from (a wedge of lid between
+  two prints that opens beside a corner). Two columns end their prints
+  at different places unless their gaps line up. A line in one picture
+  that lies on the straight line of the gaps beside it (a collage
+  divider, a pale or gray line, a horizon, two pictures that meet) shows
+  the edges of its own print: gaps that end on it from one side only,
+  or a gap that crosses it, where the print's side edge runs across. So
+  a gap that crosses the far end counts for neither side.
+- Where the line walked from, or the line that holds the far end, is
+  mostly seam, a gap line ends on the stretch itself. A dark line in one
+  picture can be found as a seam in pieces, and the stretch between the
+  pieces shows the same line.
+
+A stretch ends where the paper edge was measured at its far end, not at
+the end of the line that holds it: that line's own end lies off where
+its measured angle is off, and `_Gaps.draw` draws it on to meet the
+stretch. A stretch no longer than 10 mm is left out, as `_Gaps.draw`
+tries every gap line that far past its ends anyway. A stretch that is
+mostly narrow lid counts as lid like any gap line. At the scan edge
+nothing holds a stretch, so a cut along prints that run off the scan is
+only carried on between two gap lines or to a crossing gap. The stretches between two gap lines are found first, so that a
+later walk sees them as part of the gap it crosses. Within one round
+every walk sees the same lines, so the result does not hang on the order
+in which the lines were found, which changes when a scan is turned or
+mirrored. A stretch that lies along other gap lines for more than 30% of
+its length is dropped (`_runs_along`): within 2 mm of them, or within
+the 3 mm a gap may drift of a line along it that is not on its own
+straight line. The two edges of one widening strip of lid are found as
+two lines a few mm apart, and a stretch on the line of the one, beside
+the other, would cut a sliver off a print. A carried line is drawn on as
+a cut only at its far end: it starts on the gap line it continues.
+
+The detector compares the completed partition with the original one
+(`_recovered_prints`). The new partition must separate more boxes, and
+each original region with no indication of a join must still have a
+matching rectangle. Matching rectangles agree on all four corners within
+half a gap width and keep the original crop. Each original joined region
+that disappears must contain at least two new parts, and its contents
+must reach all four of its previous sides. At least two distinct
+matching rectangles free of join doubts provide measured print dimensions
+independent of the proposed cut. Each new box must lie with its center
+inside a previously doubtful region and agree in both dimensions with
+a reference within half a gap width. A doubt about whether two new pieces
+belong to one sheet vetoes the retry. When the doubt comes solely from a
+pair with a preserved neighbouring print, the detector keeps both crops
+and carries the doubt onto both of them. A doubt with an unrecorded
+source vetoes the retry. If the second pass also finds a cut crossing a
+retained picture, that crop keeps the warning. For a box cut off by the scan
+border the comparison uses its visible width and height in the scan's
+orientation. Fully visible prints can be compared after a quarter turn.
+
+The detector checks the actual crop footprints at the resolution of the
+gap search. It rejects substantial overlap between crops and gaps in their
+coverage where a patch of paper deeper than the width of an edge shadow
+would be lost. Lid inside the old bounding rectangle can be left outside
+the crops. For every proposed piece, a face shared with another new piece
+must show a narrow strip of shaded lid along at least half of that face.
+The strip must retain the lid hue, be darker than the usual lid tolerance
+but within twice that tolerance, and be lighter than paper on both sides.
+At least one continuous run must exceed the longest break the ordinary
+gap search already bridges. On each carried gap segment, at least 75% of
+the positions missing ordinary narrow lid must show the shaded ridge.
+A continuous run of this shaded, missing lid must exceed 5 mm. A ridge
+elsewhere on the side, or beside ordinary lid that already spans the
+segment, cannot account for the break. A verified extension can itself
+establish a shaded common side when the two spans overlap by at least
+75% of each length and their centerlines lie within a paper shadow's
+width. This checks the position and the length of the shared edge. The
+detector keeps a flagged join when the only evidence for a continuation is
+picture contrast.
+
+At or below the 150 dpi gap-search resolution, the edge of a touching pair
+can occupy a single pixel. For a light scan containing several rectangles,
+`_low_resolution_pairs` examines an oversized crop whose existing cut crosses
+a picture. It proposes a line near the middle only when the brightness changes
+in every section along the line and there is a ridge in at least half. The
+candidate paper edges must follow that proposal. An opening between the two
+sheets or a measured displacement or change in slope along their outside
+edges must corroborate it. Each outside edge needs a straight-line fit
+supported by half of its sampled pixels and a consistent displacement across
+several brightness levels. The output keeps the previous crop unless the new pieces cover its
+four extents and its visible paper.
+
+A nested set of doubtful boxes may require a shaded gap before the remaining
+pair can be measured. Each carried gap must first pass the ordinary shaded-lid
+checks. The final replacements must have unique original regions and matching
+reference crops. Each new print must connect to a retained crop through a
+measured paper opening, shaded dividing strip, or change in the exterior
+paper edge. A persistent line inside one photograph alone cannot establish
+that connection. The full visible-paper test runs again on the returned boxes.
+
+During this retry, four straight measured sides may form a slightly
+skewed quadrilateral. When opposite sides agree within the normal tilt
+tolerance but the two pairs disagree, the detector intersects the four
+measured paper edges and uses the smallest rotated rectangle enclosing
+all four resulting corners. A wavy edge, a seam selected in place of an
+edge, or a separate measured edge farther out than the width of a shadow
+prevents this fit. For the lower-right print on `packed_touch_a.jpg` it
+keeps both lower paper corners and excludes excess lid.
 
 Cutting. The gap lines and the lid within 5 mm of them are taken out of
 the regions for a moment. What is left of a region falls into pieces. Only
@@ -580,6 +753,16 @@ Some joins are only marked as doubtful:
   and parts a print of a known size off the box (within 2 mm, plus half
   of the widest gap, 5 mm), the box gets the doubt that it may hold two
   prints. A stripe of lid color in one picture can lie anywhere.
+- When two photos were separated along a straight line and may be one
+  photo, and that line carried on runs across another photo next to them
+  in its way (within 10 mm of them), parting it into two parts of at
+  least 2 inches, that photo gets the doubt that it may be two photos
+  (`_cut_runs_on`), unless it has a doubt of its own. Only one of the two
+  can be right: either the cut lies along a line in one picture, or the
+  prints along the line touch on the other side too. Two touching prints
+  above one wide print with a divider of lid color in line with the
+  place where they touch came back as one unflagged photo above two
+  halves of the wide print.
 
 Two parts of a cut count as lying edge to edge, with no lid between them,
 when their facing sides are closer than the cut is wide less one scan
@@ -781,6 +964,17 @@ Prints of other sizes are accepted. A photo more than 8% away from both
 sizes gets a size warning and is saved as it was found. This covers sizes
 such as 3.5x5, 3.5x3.5, 2.5x3.5, 3x4, 4x5, 5x5, 9x13 cm and 8x10. A 13x18 cm
 print is within 8% of 5x7 and gets no warning.
+
+A whole print must have a long side strictly less than twice its short side.
+When a measured strip leaves two plausible prints and the complete rectangle
+around them would reach 2:1, the detector can clear the doubt that they share
+one sheet. Both ends of the strip must fit within the 1 mm paper-edge shadow
+allowance, since a wider strip can hide a missed piece of paper. The doubt
+also stays when a print reaches the scanner border, where the original
+sheet could extend beyond the glass. A final crop at or
+above 2:1 is saved whole and marked doubtful for review. This check works
+without a DPI value on square pixels and uses the physical side lengths when
+the file records different resolutions across and down.
 
 A photo that passes the size check gets a ratio warning when its long side
 divided by its short side is more than 2% away from the ratio of that print

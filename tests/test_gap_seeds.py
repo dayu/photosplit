@@ -130,6 +130,17 @@ def pair(gap_mm: float, stacked: bool, tilts=(0.0, 0.0), pictures=("scene", "dar
     return specs, (7 + gap + 2 * pad, 5 + 2 * pad)
 
 
+def test_two_landscapes_with_a_measured_gap_cannot_be_one_print():
+    gap, pad = 0.6 / MM, 0.42
+    specs = [PhotoSpec((pad + 2.5, pad + 1.75), (5, 3.5), 0, picture="scene"),
+             PhotoSpec((pad + 7.5 + gap, pad + 1.75), (5, 3.5), 0, picture="dark")]
+    pixels, truth = make_scan(specs, canvas_inches=(10 + gap + 2 * pad, 3.5 + 2 * pad),
+                              dpi=150, seed=0, shadow=0.3)
+    result = detect_photos(pixels, None)
+    assert_all_found(result, truth, pixels.shape, tolerance=tolerance(150))
+    assert not any(DOUBT_MAY_BE_ONE in p.doubts for p in result.photos)
+
+
 @pytest.mark.parametrize("seed", SEEDS)
 @pytest.mark.parametrize("stacked", [False, True])
 @pytest.mark.parametrize("gap_mm", [0.5, 1.0, 2.0])

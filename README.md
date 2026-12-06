@@ -124,7 +124,9 @@ print, which can mean a few millimeters were cut off; check that photo.
 
 `DOUBTFUL` means the result may be wrong, for example two photos that touch
 were found as one, or a photo runs off the edge of the glass. The program
-still saves its best guess. Check the preview and rescan if needed.
+still saves its best guess. A crop whose long side is at least twice its
+short side is also saved whole and marked `DOUBTFUL`. Check the preview
+and rescan if needed.
 
 ### Exit codes
 

@@ -83,10 +83,10 @@ class ApiError(Exception):
         self.message = message
 
 
-def _detect(pixels: np.ndarray, dpi: float | None) -> DetectResult:
+def _detect(pixels: np.ndarray, dpi: float | None, *, pixel_height: float = 1.0) -> DetectResult:
     from photosplit.detect import detect_photos
 
-    return detect_photos(pixels, dpi)
+    return detect_photos(pixels, dpi, pixel_height=pixel_height)
 
 
 # ---------------------------------------------------------------------------
@@ -269,11 +269,16 @@ def _check_box(scan: Scan, box: Box) -> tuple[list[str], list[str]]:
 
     warnings: list[str] = []
     doubts: list[str] = []
+    photo = box.photo_box()
+    dpi_x, dpi_y = scan.size_dpi
+    if detect._exceeds_print_aspect(photo, dpi_x / dpi_y if dpi_y else 1.0):
+        doubts.append(detect.DOUBT_PRINT_ASPECT)
     if scan.detected is not None and scan.detected_dpi == scan.dpi:
         for found in scan.detected:
             if box.same_place(found):
-                # A box the user did not change keeps the notes from detection.
-                return list(found.warnings), list(found.doubts)
+                # Saved boxes can predate the aspect check. Keep their other notes.
+                previous = [note for note in found.doubts if note != detect.DOUBT_PRINT_ASPECT]
+                return list(found.warnings), previous + doubts
     if abs(box.angle) > detect.TILT_WARNING_DEGREES:
         warnings.append(detect.WARN_TILT)
     if scan.dpi is None:
@@ -282,7 +287,7 @@ def _check_box(scan: Scan, box: Box) -> tuple[list[str], list[str]]:
         warnings.append(detect.WARN_SIZE)
     elif detect._ratio_is_off(box.width, box.height, scan.dpi):
         warnings.append(detect.WARN_RATIO)
-    corners = box.photo_box().corners()
+    corners = photo.corners()
     if (corners[:, 0].min() < -1.0 or corners[:, 1].min() < -1.0
             or corners[:, 0].max() > scan.width + 1.0 or corners[:, 1].max() > scan.height + 1.0):
         doubts.append(DOUBT_PAST_EDGE)
@@ -469,7 +474,7 @@ class App:
                  detect: Callable[[np.ndarray, float | None], DetectResult] | None = None):
         self.out_dir = Path(out_dir)
         self.default_dpi = default_dpi
-        self.detect = detect or _detect
+        self.detect = detect
         self._temp = tempfile.TemporaryDirectory(prefix="photosplit-web-",
                                                  ignore_cleanup_errors=True)
         self.temp_dir = Path(self._temp.name)
@@ -774,7 +779,11 @@ class App:
 
     def _run_detection(self, scan: Scan) -> None:
         image = self._image(scan)
-        result = self.detect(image.pixels, scan.dpi)
+        dpi_x, dpi_y = scan.size_dpi
+        if self.detect is None:
+            result = _detect(image.pixels, scan.dpi, pixel_height=dpi_x / dpi_y if dpi_y else 1.0)
+        else:
+            result = self.detect(image.pixels, scan.dpi)
         scan.detected = [replace(p, warnings=list(p.warnings), doubts=list(p.doubts))
                          for p in result.photos]
         scan.detected_dpi = scan.dpi

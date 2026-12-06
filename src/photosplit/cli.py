@@ -39,7 +39,7 @@ PREVIEW_FOLDER_NAME = "preview"
 NEAR_EQUAL_DPI = 0.01
 
 
-def detect_photos(pixels: np.ndarray, dpi: float | None) -> DetectResult:
+def detect_photos(pixels: np.ndarray, dpi: float | None, *, pixel_height: float = 1.0) -> DetectResult:
     """Find the photos in a scan.
 
     The detect module is loaded on first use, so the other commands (such as
@@ -47,7 +47,7 @@ def detect_photos(pixels: np.ndarray, dpi: float | None) -> DetectResult:
     """
     from photosplit.detect import detect_photos as real_detect
 
-    return real_detect(pixels, dpi)
+    return real_detect(pixels, dpi, pixel_height=pixel_height)
 
 
 def scan_length_inches(
@@ -305,12 +305,7 @@ def _size_in_inches(box: PhotoBox, dpi: float, dpi_y: float | None) -> tuple[flo
     runs partly across and partly down, and each part is converted with its
     own resolution.
     """
-    down = dpi_y or dpi
-    a = math.radians(box.angle)
-    c, s = math.cos(a), math.sin(a)
-    width = box.width * math.hypot(c / dpi, s / down)
-    height = box.height * math.hypot(s / dpi, c / down)
-    return width, height
+    return box.side_lengths(1.0 / dpi, 1.0 / (dpi_y or dpi))
 
 
 def _format_photo(
@@ -455,7 +450,10 @@ def _process_scan(
             skip_hint = "give the real resolution with --dpi"
     report_dpi = recorded if report_dpi_y is not None else dpi
 
-    result = detect_photos(scan.pixels, dpi)
+    if report_dpi_y is None:
+        result = detect_photos(scan.pixels, dpi)
+    else:
+        result = detect_photos(scan.pixels, dpi, pixel_height=recorded / report_dpi_y)
     code = EXIT_DOUBTFUL if result.doubtful else EXIT_OK
 
     start, extension = output_name

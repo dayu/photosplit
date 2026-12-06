@@ -715,7 +715,8 @@ def test_two_different_resolutions_are_kept_in_the_outputs(tmp_path):
     scan_path.parent.mkdir()
     Image.open(clean.path).save(scan_path, quality=95, dpi=(DPI, 2 * DPI))
     code, stdout, _ = run(scan_path)
-    assert code == 0
+    assert code == cli.EXIT_DOUBTFUL
+    assert "the long side is at least twice the short side" in stdout
     assert "6.00 x 2.00 in" in stdout or "6.00 x 2.01 in" in stdout
     assert f"the pixels are not square, {DPI} dpi across and {2 * DPI} dpi down" in stdout
     for number in (1, 2):

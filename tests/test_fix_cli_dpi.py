@@ -74,15 +74,16 @@ def test_clearly_different_resolutions_keep_the_non_square_handling(
         tmp_path, monkeypatch, capsys):
     calls = []
 
-    def stand_in(pixels, dpi):
-        calls.append(dpi)
+    def stand_in(pixels, dpi, *, pixel_height):
+        calls.append((dpi, pixel_height))
         return DetectResult(photos=[PhotoBox((300.0, 300.0), 200.0, 100.0, 0.0)],
                             size_check_skipped=dpi is None)
 
     monkeypatch.setattr(cli, "detect_photos", stand_in)
     scan = _write_two_print_scan(tmp_path / "page.png", (100, 102))
     assert cli.main([str(scan)]) == 0
-    assert calls == [None]
+    recorded = read_image(scan)
+    assert calls == [(None, recorded.dpi / recorded.dpi_y)]
     line = capsys.readouterr().out
     assert "the pixels are not square, 100 dpi across and 102 dpi down" in line
 

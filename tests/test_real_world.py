@@ -69,8 +69,10 @@ def test_small_old_print_is_found(name, background, border):
                               seed=3)
     result = detect_photos(pixels, dpi)
     assert len(result.photos) == 2
-    assert not result.doubtful, [d for p in result.photos for d in p.doubts]
     small = result.photos[0]
+    expected = [detect.DOUBT_PRINT_ASPECT] if name in ("photo booth strip", "strip lying flat") else []
+    assert small.doubts == expected
+    assert not result.photos[1].doubts and not result.doubts
     assert max(side_loss(small, truth[0])) <= EDGE_TOLERANCE
     assert min(side_loss(small, truth[0])) >= -EDGE_TOLERANCE
     assert small.warnings == [detect.WARN_SIZE]

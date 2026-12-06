@@ -28,6 +28,7 @@ import numpy as np
 import pytest
 
 import roundtrip as rt
+from photosplit.detect import DOUBT_PRINT_ASPECT
 from photosplit.model import PhotoBox
 from roundtrip import Case, Print
 from synth import MM_PER_INCH
@@ -72,7 +73,7 @@ def case_list() -> list[Case]:
         Print((4.25, 1.8), (7.6, 2.6), 0.8, picture=("color", 15)),
         Print((2.2, 7.5), (2.5, 7.0), -1.2, picture=("color", 16)),
         Print((6.2, 7.5), (3.0, 7.5), 2.2, picture=("color", 17)),
-    ]))
+    ], expect_doubt=DOUBT_PRINT_ASPECT))
     c.append(Case("large_8x10", [Print((4.25, 5.85), (8, 10), 0.7, picture=("color", 18))]))
     c.append(Case("six_wallets", [
         Print((2.2, 1.9), (3.5, 2.5), 2.0, picture=("color", 19)),
@@ -230,7 +231,7 @@ def family_cases() -> list[Case]:
         Print((4.25, 1.4), (8, 2), 0.3, picture=varied("pano_wilder_kaiser")),
         Print((4.25, 4.3), (7.5, 2.6), -0.8, picture=varied("pano_bjornlunda")),
         Print((4.25, 7.2), (7, 2.3), 1.6, picture=varied("pano_tasman_lake")),
-    ], canvas=(8.5, 9.0), seed=15))
+    ], canvas=(8.5, 9.0), seed=15, expect_doubt=DOUBT_PRINT_ASPECT))
     # Fine texture that fills the frame. A soft or shifted resampling of
     # the tilted print shows up all over the picture.
     c.append(Case("fine_texture", [

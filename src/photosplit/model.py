@@ -73,6 +73,13 @@ class PhotoBox:
     warnings: list[str] = field(default_factory=list)
     doubts: list[str] = field(default_factory=list)
 
+    def side_lengths(self, pixel_width: float, pixel_height: float) -> tuple[float, float]:
+        """Physical side lengths, including the tilt on a scan with unequal pixel sizes."""
+        a = math.radians(self.angle)
+        c, s = math.cos(a), math.sin(a)
+        return (self.width * math.hypot(c * pixel_width, s * pixel_height),
+                self.height * math.hypot(s * pixel_width, c * pixel_height))
+
     def corners(self) -> np.ndarray:
         """Return the 4 corners as a (4, 2) float array of (x, y).
 

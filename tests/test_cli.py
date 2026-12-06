@@ -55,7 +55,7 @@ class FakeDetect:
         self.doubts = doubts or []
         self.calls: list[tuple[tuple[int, ...], float | None]] = []
 
-    def __call__(self, pixels, dpi):
+    def __call__(self, pixels, dpi, *, pixel_height=1.0):
         self.calls.append((pixels.shape, dpi))
         return DetectResult(
             photos=[

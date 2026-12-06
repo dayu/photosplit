@@ -233,6 +233,25 @@ GAP_EVEN_LEVELS = 3.0
 # closes there. So a gap line is tried as a cut for this much past each
 # end, when it meets the outline of its region or another gap line there.
 GAP_REACH_MM = 10.0
+# A gap line is carried on where the prints touch (see _continued_cuts)
+# when a paper edge shows on at least CUT_EDGE_SHARE of the stretch: the
+# strongest change in color across the line, between pixels
+# CUT_EDGE_SIDE_MM to each side.
+CUT_EDGE_SHARE = GAP_SCAN_SHARE
+CUT_EDGE_SIDE_MM = 0.5
+# Where such a line ends at the open lid, the outline must turn: the paper
+# beside it goes on, with no lid across it, from this far before the end
+# to this far past it (see _outline_turns).
+CUT_CORNER_MM = 2.0
+# The paper edge measured along such a stretch runs along the gap line, at
+# most this many degrees off it. The angle of a gap line is measured on its
+# own length only, so it may be off by a degree or two; an edge at a
+# larger angle, such as the side of a pale block in a picture, is another
+# edge.
+CUT_EDGE_MAX_DEGREES = 3.0
+# A gap line at least this many degrees from the line of a walk can cross
+# its way (see _crossings); a line closer to it runs along it.
+GAP_CROSS_MIN_DEGREES = 30.0
 # At the narrow end of a measured wedge, allow this much lateral paper
 # overlap. The two recovered rectangle angles must confirm the two edges.
 GAP_MAX_OVERLAP_MM = 2.0
@@ -341,6 +360,8 @@ SIZE_TOLERANCE = 0.08
 # print size (1.5 for 4x6, 1.4 for 5x7). On a 4x6 print this is a side cut
 # short by 2 to 3 mm, which the size check alone cannot see.
 RATIO_TOLERANCE = 0.02
+# A complete single print must have a long-to-short side ratio strictly below this.
+MAX_PRINT_ASPECT = 2.0
 # A photo tilted by more than this many degrees gets a tilt warning.
 TILT_WARNING_DEGREES = 20.0
 # A region filling less than this share of its rectangle is doubtful.
@@ -911,6 +932,7 @@ DOUBT_CUT_CROSSES = (
     "the line that separates this photo from the next one crosses a picture, "
     "the photos may touch"
 )
+DOUBT_PRINT_ASPECT = "the long side is at least twice the short side, check that this is one whole print"
 DOUBT_TOO_BIG = "region is far bigger than 5x7, two photos may be joined"
 DOUBT_ENCLOSED_LID = (
     "several gaps meet a patch of scanner lid inside this region, photos may be joined"
@@ -926,6 +948,11 @@ DOUBT_GAP_INSIDE = (
 DOUBT_MAY_BE_ONE = (
     "this photo was separated from the next one along a straight line, the "
     "two may be parts of one photo"
+)
+# A photo that the line of such a cut, carried on, crosses from side to side.
+DOUBT_CUT_RUNS_ON = (
+    "the line that separates the two photos next to this one runs on across it, "
+    "it may be two photos that lie against each other"
 )
 # A corner of the box is bare lid (see _lid_notch).
 DOUBT_LID_CORNER = (
@@ -3258,9 +3285,30 @@ def _seam_side(region, seams, nominal_dpi: float):
     return None
 
 
+def _enclose_paper_edges(frames, side_points, turns, signs, far_points, nominal_dpi):
+    """Enclose four independently measured straight edges of a skewed print."""
+    lines = []
+    for i, (_, along, inward, _) in frames:
+        slope = signs[i] * math.tan(math.radians(turns[i]))
+        normal = inward - slope * along
+        offset = np.median(side_points[i] @ normal)
+        if far_points[i] is not None:
+            # A separate paper edge found further out takes precedence.
+            distance = offset - np.median(far_points[i] @ normal)
+            if distance > SHADOW_MAX_MM * nominal_dpi / MM_PER_INCH:
+                return None
+        lines.append((normal, offset))
+    points = []
+    for horizontal, vertical in ((0, 2), (0, 3), (1, 3), (1, 2)):
+        normals, offsets = zip(lines[horizontal], lines[vertical])
+        points.append(np.linalg.solve(normals, offsets))
+    center, (width, height), tilt = cv2.minAreaRect(np.asarray(points, np.float32))
+    return center, _fold_tilt(tilt, width, height)
+
+
 def _refine(pixels: np.ndarray, region: _Region, nominal_dpi: float,
             label_img: np.ndarray | None = None, marked: np.ndarray | None = None,
-            keep_out: np.ndarray | None = None, seams=()) -> _Refined:
+            keep_out: np.ndarray | None = None, seams=(), recover: bool = False) -> _Refined:
     """Correct a rough rectangle at full resolution.
 
     The tilt is corrected by the median over the sides that agree. When two
@@ -3345,6 +3393,19 @@ def _refine(pixels: np.ndarray, region: _Region, nominal_dpi: float,
             elif turns:
                 # No two sides agree: back to the tilt of the rough rectangle.
                 turn = region.angle - angle
+        if (recover and round_number == 1 and seam is None and len(turns) == 4
+                and not any(wavy) and set(agree) in ({0, 1}, {2, 3})
+                and max(turns.values()) - min(turns.values()) <= GAP_SCAN_RANGE
+                and abs(turns[0] - turns[1]) <= SIDE_ANGLE_TOLERANCE
+                and abs(turns[2] - turns[3]) <= SIDE_ANGLE_TOLERANCE):
+            # The two opposite pairs are straight and agree internally, but
+            # their tilts differ. Fit their four paper corners before cropping.
+            skew = _enclose_paper_edges(frames, side_points, turns, signs, far_points, nominal_dpi)
+            if skew is not None:
+                center, (angle, width, height, order) = skew
+                return _Refined(center, width, height, angle, [True] * 4, [False] * 4,
+                                [far_points[i] is not None for i in order],
+                                far_move=[far_move[i] for i in order])
         tilt_agreed = len(turns) < 2 or bool(agree)
         # A wavy side keeps its place even when its tilt disagrees.
         dropped = [i in turns and i not in agree and not wavy[i] for i in range(4)]
@@ -3668,7 +3729,7 @@ def _border_misfit(refined: _Refined, side: int) -> float:
 
 
 def _refine_regions(pixels: np.ndarray, regions, nominal_dpi: float, label_img: np.ndarray,
-                    marked: np.ndarray | None, seams=()) -> dict[int, _Refined]:
+                    marked: np.ndarray | None, seams=(), recover: bool = False) -> dict[int, _Refined]:
     """Correct every rough rectangle, then settle which print owns a far line.
 
     The far search of one print takes the outermost line within its
@@ -3698,7 +3759,7 @@ def _refine_regions(pixels: np.ndarray, regions, nominal_dpi: float, label_img: 
     not close to a rectangle are left out.
     """
     refined = {region.label: _refine(pixels, region, nominal_dpi, label_img, marked,
-                                     seams=seams)
+                                     seams=seams, recover=recover)
                for region in regions if region.fill >= MIN_FILL}
     by_label = {region.label: region for region in regions}
     tolerance = SHADOW_MAX_MM * nominal_dpi / MM_PER_INCH
@@ -3752,7 +3813,7 @@ def _refine_regions(pixels: np.ndarray, regions, nominal_dpi: float, label_img: 
         for label, others in again.items():
             keep_out = np.concatenate([_box_outline(refined[other]) for other in others])
             refined[label] = _refine(pixels, by_label[label], nominal_dpi, label_img, marked,
-                                     keep_out, seams)
+                                     keep_out, seams, recover=recover)
     return refined
 
 
@@ -6399,6 +6460,26 @@ def _size_is_known(width: float, height: float, dpi: float) -> bool:
     return _print_size_gaps(width, height, dpi) is not None
 
 
+def _exceeds_print_aspect(box: PhotoBox, pixel_height: float = 1.0) -> bool:
+    """pixel_height is measured in units of one horizontal pixel."""
+    width, height = ((box.width, box.height) if pixel_height == 1.0
+                     else box.side_lengths(1.0, pixel_height))
+    return max(width, height) >= MAX_PRINT_ASPECT * min(width, height)
+
+
+def _aspect_rules_out_one(whole: PhotoBox, parts: list[PhotoBox], pixel_height: float,
+                          nominal_dpi: float) -> bool:
+    """Can the shape of two prints settle an already measured, ambiguous strip?"""
+    if (len(parts) != 2 or whole.touches_border or not _exceeds_print_aspect(whole, pixel_height)
+            or any(p.touches_border or _exceeds_print_aspect(p, pixel_height) for p in parts)):
+        return False
+    # A wider strip can hide paper that the facing crops missed. Keep it
+    # doubtful if either end exceeds the allowance for a paper edge and its shadow.
+    outward, _, ends = _facing_ends(*parts)
+    tolerance = SHADOW_MAX_MM * nominal_dpi / MM_PER_INCH
+    return all(0 <= float((other - own) @ outward) <= tolerance for own, other, _ in ends)
+
+
 def _ratio_is_off(width: float, height: float, dpi: float) -> bool:
     """True when a box of a known print size has the wrong side ratio."""
     gaps = _print_size_gaps(width, height, dpi)
@@ -6709,12 +6790,15 @@ class _Gaps:
     def __init__(self, segments, lid, spread: float, thin: np.ndarray, per_mm: float,
                  other_lid: bool, broad: np.ndarray):
         self.other_lid = other_lid
+        self.recover = False
         self.sure = None
         self.anchored: list[tuple[np.ndarray, np.ndarray]] = []
         self.slope: np.ndarray | None = None
         self.bare: np.ndarray | None = None
         self.shade: tuple[np.ndarray, float] | None = None
         self.extensions: dict[int, _GapWedge] = {}
+        self.continued: set[int] = set()
+        self.unsure_partners: dict[int, set[int]] = {}
         self.segments = segments
         self.lid = lid
         self.spread = spread
@@ -6808,16 +6892,17 @@ class _Gaps:
                 start, end = wedge.mouth.mean(axis=0), wedge.tip.mean(axis=0)
             if even or wedge is not None or not only_even:
                 extra = reach if wedge is None else max(reach, round(wedge.reach * scale[0]))
-                ends.append((start * scale - 0.5, end * scale - 0.5, extra))
+                ends.append((start * scale - 0.5, end * scale - 0.5, extra,
+                             index in self.continued))
         # Each line with its own number, to tell the lines apart.
         numbered = np.zeros((h, w), np.int32)
-        for number, (a, b, _) in enumerate(ends, start=1):
+        for number, (a, b, _, _) in enumerate(ends, start=1):
             cv2.line(numbered, (int(round(a[0])), int(round(a[1]))),
                      (int(round(b[0])), int(round(b[1]))), number, 3, cv2.LINE_8)
         lines = (numbered > 0).astype(np.uint8)
         band = np.zeros((h, w), np.uint8)
         half = GAP_MAX_MM * per_mm / 2.0
-        for number, (a, b, tip_reach) in enumerate(ends, start=1):
+        for number, (a, b, tip_reach, attached) in enumerate(ends, start=1):
             d = (b - a) / max(float(np.linalg.norm(b - a)), 1e-6)
             if region is not None:
                 grown = []
@@ -6826,6 +6911,11 @@ class _Gaps:
                 moves = [0.0] + [sign * move for move in range(
                     1, int(math.ceil(SHADOW_MAX_MM * per_mm)) + 1) for sign in (-1.0, 1.0)]
                 for point, step, limit in ((a, -d, reach), (b, d, tip_reach)):
+                    if attached and point is a:
+                        # A line carried on from the end of a gap line
+                        # starts on that line: it is not drawn on there.
+                        grown.append(point)
+                        continue
                     met = None
                     for far in range(3, limit + 1):
                         x, y = np.round(point + far * step).astype(int)
@@ -7644,6 +7734,545 @@ def _follow(mask: np.ndarray, tail: np.ndarray, tip: np.ndarray, break_len: floa
     return np.array([x[last[1], last[0]], y[last[1], last[0]]], np.float64)
 
 
+def _continued_cuts(small: np.ndarray, lid: np.ndarray, broad: np.ndarray, lines: list,
+                    per_mm: float) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Carry gap lines on where two prints touch, as far as the cut is sure.
+
+    Along part of a straight cut between two columns of prints the papers
+    can touch, or leave a strip of lid so narrow that it lies in shade and
+    has neither the lid color nor the look of a seam. The gap line stops
+    where that stretch begins. So each end of a gap line is followed on
+    straight ahead (see _walk_on). The stretch is a cut when a paper edge
+    shows along it and its far end is held too: by another gap line on
+    the same straight line, by a gap of lid that crosses its way, or by a
+    corner of the outline (see _outline_turns). A line in one picture,
+    such as a collage divider or the side of a frame, ends where that
+    print ends, at a straight outline. At the scan edge nothing holds the
+    end.
+
+    A line in a picture that passes for a seam, such as a dark line, can be
+    found in pieces, and the stretch between two pieces shows the same
+    line. So where the line walked from or the line that holds the far end
+    is mostly seam, a stretch only counts where another gap line ends on it
+    from one side, as the gap between two prints of one column ends on the
+    cut between two columns.
+
+    The stretches between two lines are found first. They join the lines
+    that the later walks meet. Within one round each walk sees the same
+    lines, so the result does not hang on the order of the lines, which
+    changes when the scan is turned or mirrored.
+
+    small: the copy at GAP_DPI. lid: its narrow and open lid. broad: the
+    open lid alone. lines: the gap lines as (start, end, True when at
+    least half of the line is lid), in the coordinates of these masks.
+
+    Returns the new lines as (start, end).
+    """
+    mostly_lid = [bool(is_lid) for _, _, is_lid in lines]
+    lines = [(np.asarray(start, np.float64), np.asarray(end, np.float64))
+             for start, end, _ in lines]
+    found: list[tuple[np.ndarray, np.ndarray]] = []
+    found_lid: list[bool] = []
+    h, w = lid.shape
+    # The open lid that reaches the scan border: the lid around the prints.
+    # A large pale area inside a picture does not reach it.
+    count, labels = cv2.connectedComponents(broad.astype(np.uint8), connectivity=8)
+    outer = np.zeros(count, bool)
+    outer[np.concatenate((labels[0], labels[-1], labels[:, 0], labels[:, -1]))] = True
+    outer[0] = False
+    outside = outer[labels]
+    for to_outline in (False, True):
+        known = lines + found
+        known_lid = mostly_lid + found_lid
+        numbered = np.zeros((h, w), np.float32)
+        for number, (start, end) in enumerate(known, start=1):
+            a, b = np.floor(start).astype(int), np.floor(end).astype(int)
+            cv2.line(numbered, (int(a[0]), int(a[1])), (int(b[0]), int(b[1])), number, 1)
+        new: list[tuple[np.ndarray, np.ndarray, bool]] = []
+        for index, (start, end) in enumerate(lines):
+            for tail, tip in ((start, end), (end, start)):
+                if not _anchored(lines, index, tail, outside, per_mm):
+                    continue
+                far = _walk_on(small, lid, broad, known, known_lid, numbered, index, tail,
+                               tip, per_mm, to_outline)
+                if far is None or _runs_along(tip, far, known, (h, w), per_mm):
+                    continue
+                new.append((tip.copy(), far, mostly_lid[index]))
+        # Two walks toward each other find the same stretch: it is kept once.
+        for number, (tip, far, is_lid) in enumerate(new):
+            if any(_runs_along(tip, far, [(a, b)], (h, w), per_mm)
+                   for a, b, _ in new[:number]):
+                continue
+            found.append((tip, far))
+            found_lid.append(is_lid)
+    return found
+
+
+def _runs_along(tip: np.ndarray, far: np.ndarray, lines: list, shape: tuple[int, int],
+                per_mm: float) -> bool:
+    """True when the stretch from tip to far is a gap that was found before.
+
+    A gap is found as two lines where a strip of lid widens or shades, one
+    along each paper edge. A stretch on the straight line of the one can
+    run beside the other, a few mm off: it then cuts a sliver off a print.
+    So a stretch is that gap when, for more than GAP_SAME_SHARE of its
+    length, it lies on other gap lines, within GAP_SAME_MM, as two lines of
+    one gap do (see _gap_lines), or beside them, as far to each side as a
+    gap may drift. Only lines that run more along the stretch than across
+    it count beside it, and not a line on its own straight line (within
+    the SHADOW_MAX_MM of an edge and its shadow): that is the gap the
+    stretch carries on. The ends of the stretch lie on gap lines anyway
+    and are left out.
+    """
+    h, w = shape
+    length = float(np.linalg.norm(far - tip))
+    beside_px = int(math.ceil(GAP_FOLLOW_DRIFT_MM * per_mm))
+    margin = (beside_px + 1) / length if length else 1.0
+    if margin >= 0.5:
+        return False
+    along = (far - tip) / length
+    normal = np.array([-along[1], along[0]])
+    on = np.zeros((h, w), np.uint8)
+    beside = np.zeros((h, w), np.uint8)
+    for start, end in lines:
+        a, b = np.floor(start).astype(int), np.floor(end).astype(int)
+        ends = (tuple(int(v) for v in a), tuple(int(v) for v in b))
+        cv2.line(on, *ends, 1, max(3, int(round(GAP_SAME_MM * per_mm))))
+        offset = max(abs(float(np.dot(start - tip, normal))), abs(float(np.dot(end - tip, normal))))
+        runs = abs(float(np.dot(end - start, along))) > abs(float(np.dot(end - start, normal)))
+        if runs and offset > SHADOW_MAX_MM * per_mm:
+            cv2.line(beside, *ends, 1, 2 * beside_px + 1)
+    count = max(2, int(length // 4))
+    points = tip[None, :] + np.linspace(margin, 1.0 - margin, count)[:, None] * (far - tip)[None, :]
+    ix = np.clip(points[:, 0].astype(int), 0, w - 1)
+    iy = np.clip(points[:, 1].astype(int), 0, h - 1)
+    return bool(max(on[iy, ix].mean(), beside[iy, ix].mean()) > GAP_SAME_SHARE)
+
+
+def _chain(lines: list, mostly_lid: list, index: int, number: int,
+           reach: float) -> tuple[np.ndarray, np.ndarray]:
+    """The ends of gap line number (from 0) together with the lines that
+    go on along its straight line, end to end within reach, as one gap
+    found in pieces does. Line index and lines that are no lid by the
+    mostly_lid flags are left out."""
+    a, b = lines[number]
+    span = float(np.linalg.norm(b - a))
+    if span < 1.0:
+        return a, b
+    along = (b - a) / span
+    across = np.array([-along[1], along[0]])
+    low, high = 0.0, span
+    grown = True
+    used = {number, index}
+    while grown:
+        grown = False
+        for other, (c, d) in enumerate(lines):
+            if other in used or not mostly_lid[other]:
+                continue
+            if max(abs(float((c - a) @ across)), abs(float((d - a) @ across))) > reach:
+                continue
+            tc, td = sorted((float((c - a) @ along), float((d - a) @ along)))
+            if tc <= high + reach and td >= low - reach:
+                low, high = min(low, tc), max(high, td)
+                used.add(other)
+                grown = True
+    return a + low * along, a + high * along
+
+
+def _crossings(lines: list, mostly_lid: list, index: int, tip: np.ndarray, along: np.ndarray,
+               across: np.ndarray, per_mm: float) -> tuple[list[float], set[int]]:
+    """Where gaps of lid cross the straight line of a walk from tip.
+
+    A gap crosses when gap lines that are mostly lid reach at least
+    GAP_REACH_MM to both sides of the line at one place, within the
+    GAP_FOLLOW_DRIFT_MM a gap may drift: one line across, or two lines
+    that end on it from the two sides. A line that only ends on it from
+    one side is the gap between two prints of one column. The test uses
+    the angle of each line, so a crossing gap at a slant counts too, up to
+    GAP_CROSS_MIN_DEGREES from the line of the walk.
+
+    Returns the places, as distances from tip along the walk (negative
+    behind tip), sorted, and the numbers (from 1) of the lines that cross.
+    """
+    reach = GAP_FOLLOW_DRIFT_MM * per_mm + max(1.0, SHADOW_MAX_MM * per_mm)
+    far = GAP_REACH_MM * per_mm
+    slant = math.sin(math.radians(GAP_CROSS_MIN_DEGREES))
+    ends = []
+    for number, (a, b) in enumerate(lines):
+        if number == index or not mostly_lid[number]:
+            continue
+        a, b = _chain(lines, mostly_lid, index, number, reach)
+        span = float(np.linalg.norm(b - a))
+        da, db = float((a - tip) @ across), float((b - tip) @ across)
+        if span < 1.0 or abs(da - db) < slant * span:
+            continue
+        if min(da, db) > reach or max(da, db) < -reach:
+            # It stays away on one side.
+            continue
+        meet = a + (b - a) * (da / (da - db))
+        ends.append((float((meet - tip) @ along), max(da, db, 0.0), max(-da, -db, 0.0),
+                     number + 1))
+    places, numbers = [], set()
+    for place, _, _, _ in ends:
+        close = [(pos, neg, number) for other, pos, neg, number in ends
+                 if abs(other - place) <= reach]
+        if max(pos for pos, _, _ in close) >= far and max(neg for _, neg, _ in close) >= far:
+            places.append(place)
+            numbers |= {number for _, _, number in close}
+    return sorted(places), numbers
+
+
+def _ends_on(lines: list, skip: set[int], tip: np.ndarray, along: np.ndarray,
+             across: np.ndarray, low: float, high: float, per_mm: float) -> bool:
+    """True when a gap line ends from one side on a stretch of a walk.
+
+    The stretch runs from tip + low * along to tip + high * along. A line
+    counts when
+    it lies at GAP_CROSS_MIN_DEGREES or more to the stretch and one of its
+    ends lies on it, within the GAP_FOLLOW_DRIFT_MM a gap may drift, as
+    the gap between two prints of one column ends on the cut between two
+    columns. skip: the numbers (from 1) of lines that do not count.
+    """
+    reach = GAP_FOLLOW_DRIFT_MM * per_mm + max(1.0, SHADOW_MAX_MM * per_mm)
+    slant = math.sin(math.radians(GAP_CROSS_MIN_DEGREES))
+    for number, (a, b) in enumerate(lines, start=1):
+        if number in skip:
+            continue
+        span = float(np.linalg.norm(b - a))
+        da, db = float((a - tip) @ across), float((b - tip) @ across)
+        if span < 1.0 or abs(da - db) < slant * span:
+            continue
+        for end, d in ((a, da), (b, db)):
+            if abs(d) <= reach and low - reach <= float((end - tip) @ along) <= high + reach:
+                return True
+    return False
+
+
+def _anchored(lines: list, index: int, tail: np.ndarray, outside: np.ndarray,
+              per_mm: float) -> bool:
+    """True when gap line number index starts at a gap: its tail end lies
+    within the GAP_FOLLOW_DRIFT_MM a gap may drift (and the SHADOW_MAX_MM of
+    an edge and its shadow) of the open lid that reaches the scan border
+    (outside), the scan border or another gap
+    line that meets it at GAP_CROSS_MIN_DEGREES or more. A line that ends
+    inside a picture at both ends is a line in that picture, such as a pale
+    stripe of sky, and so are the other lines along that stripe."""
+    h, w = outside.shape
+    reach = GAP_FOLLOW_DRIFT_MM * per_mm + max(1.0, SHADOW_MAX_MM * per_mm)
+    x, y = float(tail[0]), float(tail[1])
+    if min(x, y, w - x, h - y) <= reach:
+        return True
+    r = int(math.ceil(reach))
+    xi, yi = int(math.floor(x)), int(math.floor(y))
+    if outside[max(0, yi - r):yi + r + 1, max(0, xi - r):xi + r + 1].any():
+        return True
+    own = lines[index][1] - lines[index][0]
+    own = own / max(float(np.linalg.norm(own)), 1e-9)
+    slant = math.sin(math.radians(GAP_CROSS_MIN_DEGREES))
+    for number, (a, b) in enumerate(lines):
+        d = b - a
+        if number == index or abs(float(d[0] * own[1] - d[1] * own[0])) < slant * max(
+                float(np.linalg.norm(d)), 1e-9):
+            continue
+        t = float(np.clip((tail - a) @ d / max(float(d @ d), 1e-9), 0.0, 1.0))
+        if float(np.linalg.norm(a + t * d - tail)) <= reach:
+            return True
+    return False
+
+
+def _walk_on(small: np.ndarray, lid: np.ndarray, broad: np.ndarray, lines: list,
+             mostly_lid: list, numbered: np.ndarray, index: int, tail: np.ndarray,
+             tip: np.ndarray, per_mm: float, to_outline: bool) -> np.ndarray | None:
+    """Follow gap line number index on past its end tip; see _continued_cuts.
+
+    The walk goes straight on until it meets another gap line on the same
+    straight line (within GAP_FOLLOW_DRIFT_MM), a gap of lid that crosses
+    its way (_crossings), the open lid, or the scan edge. It goes on past
+    a gap line that only ends on it from one side, as the gaps between the
+    prints of one column do. numbered: the lines drawn with their numbers,
+    one pixel wide.
+
+    A walk starts only where the gap line leaves the lid. Where a gap
+    crosses the line between that place and tip, the line has run on past
+    the gap into a picture, as along a horizon that lines up with the gap
+    between two prints beside it: there is no walk. The same holds when
+    such a gap crosses at the tip: the walk would start in another print.
+
+    A paper edge must show along the stretch: at CUT_EDGE_SHARE of its
+    steps or more, the line is narrow lid, or the strongest change in color
+    across the line (between pixels CUT_EDGE_SIDE_MM to each side, within
+    GAP_FOLLOW_DRIFT_MM of the line) is at least GAP_SEAM_MIN_LEVELS and
+    lies on one straight line, within SHADOW_MAX_MM, that starts within
+    GAP_SAME_MM of tip (where two lines are one gap), stays within
+    GAP_FOLLOW_DRIFT_MM of the gap line and runs at most
+    CUT_EDGE_MAX_DEGREES off it. Where a picture runs across, the
+    strongest change lies anywhere.
+
+    to_outline: also accept a stretch that ends at the open lid where the
+    outline turns (_outline_turns). Otherwise only a stretch between two
+    lines counts.
+
+    Where the line walked from, or the line on the same straight line that
+    holds the far end, is mostly seam, the stretch only counts when a gap
+    line ends on it from one side on the way, as the gap between two prints
+    of one column does.
+
+    Returns the far end of the stretch, or None when it is no cut.
+    """
+    h, w = lid.shape
+    length = float(np.linalg.norm(tip - tail))
+    if length < GAP_MIN_LENGTH_INCHES * MM_PER_INCH * per_mm:
+        return None
+    drift = GAP_FOLLOW_DRIFT_MM * per_mm
+    tol = max(1.0, SHADOW_MAX_MM * per_mm)
+    side = max(1, int(round(CUT_EDGE_SIDE_MM * per_mm)))
+    near = int(math.ceil(drift))
+    half = near + side
+    width = max(3, int(round(GAP_SAME_MM * per_mm)))
+    along = (tip - tail) / length
+    across = np.array([-along[1], along[0]])
+    room = [(size - value) / step if step > 0 else -value / step
+            for value, step, size in ((tip[0], along[0], w), (tip[1], along[1], h))
+            if abs(step) > 1e-9]
+    steps = int(min(room)) - 1
+    if steps < GAP_BREAK_MM * per_mm:
+        return None
+    crossings, crossing = _crossings(lines, mostly_lid, index, tip, along, across, per_mm)
+    # Behind tip a seam across the line counts as well: past it lies
+    # another print just as past a gap of lid.
+    any_gap, seams = _crossings(lines, [True] * len(lines), index, tip, along, across, per_mm)
+    crossing |= seams
+    if any(-length <= place <= drift + tol for place in any_gap):
+        # The line runs past a gap that crosses it, or tip lies in one: past
+        # that gap lies another print, and the line may have run on into
+        # its picture, along a horizon or a pale edge that lines up with
+        # the gap. A walk starts only before any crossing gap.
+        return None
+    ahead = [place for place in crossings if place > drift + tol]
+    # Narrow lid only: open lid, or a large pale area of a picture that has
+    # its color, shows no paper edge along the line.
+    on_lid = _sample_strip((lid & ~broad).astype(np.uint8), tip, along, across, steps, -1, 2,
+                           cv2.INTER_NEAREST).any(axis=0)
+    # The open lid is looked for as far to each side as the cut may drift
+    # from the straight line of the gap line: the line is measured on its
+    # own length only, and a slight error of its angle grows on the way.
+    opening = _sample_strip(broad.astype(np.uint8), tip, along, across, steps, -near,
+                            near + 1, cv2.INTER_NEAREST).any(axis=0)
+    met = _sample_strip(numbered, tip, along, across, steps, -(width // 2), width // 2 + 1,
+                        cv2.INTER_NEAREST).astype(np.int32)
+    # Lines that pass by the tip, such as a gap that ends there from the
+    # side, do not end the walk.
+    x, y = np.floor(tip).astype(int)
+    passing = set(np.unique(numbered[max(0, y - width):y + width + 1,
+                                     max(0, x - width):x + width + 1]).astype(int))
+    passing |= {0, index + 1} | crossing
+    crossed = int(math.floor(ahead[0])) if ahead else steps
+    stop, other = steps, None
+    for t in range(steps):
+        if t >= crossed:
+            # A gap that crosses the way: past it lies another print.
+            stop, other = t, -1
+            break
+        if opening[t] and (t == 0 or not opening[t - 1]):
+            # Where rounded corners meet, a cut shows a small opening onto
+            # the lid, no longer than a gap is wide. A longer one is the
+            # open lid around the prints.
+            run = steps - t if opening[t:].all() else int(np.argmin(opening[t:]))
+            if run > GAP_MAX_MM * per_mm or t + run == steps:
+                if ahead and crossed <= t + run:
+                    # The crossing gap opens onto the lid here.
+                    stop, other = crossed, -1
+                else:
+                    stop, other = t, 0
+                break
+        for number in np.unique(met[:, t]):
+            if int(number) in passing:
+                continue
+            a, b = lines[int(number) - 1][:2]
+            if all(abs(float((p - tip) @ across)) <= drift + tol for p in (a, b)):
+                stop, other = t, int(number)
+                break
+        if other is not None:
+            break
+    if other is None or (other == 0 and not to_outline):
+        return None
+    if stop <= GAP_REACH_MM * per_mm:
+        # _Gaps.draw tries every gap line this far past its ends already.
+        return None
+    if not (mostly_lid[index] and (other <= 0 or mostly_lid[other - 1])) and not _ends_on(
+            lines, {index + 1, other} | crossing, tip, along, across, 0.0, stop, per_mm):
+        return None
+    # The whole cut must show that prints meet on it from both sides: the
+    # prints on each side end on it, at different places (_staggered). A
+    # divider across one print or a collage, found in pieces where it has
+    # the lid color, shows prints that end on one side only, or on both
+    # sides at one place: the edges of the print with the line in it.
+    if not _staggered(lines, {index + 1, other}, lid, broad, tail, tip, along, across, length,
+                      float(stop), other, per_mm):
+        return None
+    # The strongest change in color across the line, at each step.
+    block = _sample_strip(small, tip, along, across, stop, -half, half + 1)
+    if block.ndim == 2:
+        block = block[:, :, None]
+    change = _channel_max(np.abs(block[2 * side:] - block[:-2 * side]))
+    offsets = np.arange(-near, near + 1)
+    change = change[offsets + half - side]
+    best = change.argmax(axis=0)
+    # A sharp edge gives the same change at every offset within
+    # CUT_EDGE_SIDE_MM of it: the edge lies in the middle of those, on
+    # whichever side of the line the walk looks from.
+    last = len(offsets) - 1 - change[::-1].argmax(axis=0)
+    place = (offsets[best] + offsets[last]) / 2.0
+    strong = change[best, np.arange(stop)] >= GAP_SEAM_MIN_LEVELS
+    shown = on_lid[:stop].copy()
+    at = np.flatnonzero(strong)
+    fit = _fit_line(at + 0.5, place[at].astype(np.float64), tol)
+    if (fit is not None and max(abs(fit[0]), abs(fit[0] + fit[1] * stop)) <= drift
+            and abs(fit[0]) <= GAP_SAME_MM * per_mm
+            and abs(fit[1]) <= math.tan(math.radians(CUT_EDGE_MAX_DEGREES))):
+        shown[at[fit[2]]] = True
+    else:
+        fit = None
+    if shown.mean() < CUT_EDGE_SHARE:
+        return None
+    # At the far end, where the paper edge was measured. A line on the
+    # same straight line is drawn on to meet it (see _Gaps.draw); its own
+    # end may lie a little off, where its measured angle is a little off.
+    shift = 0.0 if fit is None else fit[0] + fit[1] * stop
+    if other != 0:
+        # The cut meets the other line, or ends in the crossing gap.
+        return tip + stop * along + shift * across
+    if not _outline_turns(lid, tip + stop * along, along, across, per_mm):
+        return None
+    return tip + stop * along + shift * across
+
+
+def _staggered(lines: list, skip: set[int], lid: np.ndarray, broad: np.ndarray, tail: np.ndarray,
+               tip: np.ndarray, along: np.ndarray, across: np.ndarray, length: float, stop: float,
+               other: int, per_mm: float) -> bool:
+    """True when prints on both sides of a cut end on it, at different places.
+
+    The cut runs from tail through tip to tip + stop * along. Where two
+    columns of prints touch, each column shows where its own prints end:
+    a gap line between two of its prints ends on the cut from that side,
+    or the outline turns where a print ends at the open lid (see
+    _outline_turns), or a gap crosses the cut where it ends. The prints of
+    the two columns end at different places unless their gaps line up.
+    A line in one picture shows prints that end on one side only, or on
+    both sides at one place, where the print with the line in it has its
+    own edges: the line runs from one side of that print to the other.
+
+    A gap line counts when it lies at GAP_CROSS_MIN_DEGREES or more to
+    the cut and one of its ends lies on it, within the GAP_FOLLOW_DRIFT_MM
+    a gap may drift (and the SHADOW_MAX_MM of an edge and its shadow), and
+    not where the line walked from starts. skip: the numbers (from 1) of
+    the lines that do not count. other: -1 when a gap crosses at the far
+    end, 0 when the cut ends at the open lid, else the number of the line
+    there. The places must lie further apart than that drift. A gap
+    that crosses the far end counts for neither side: the edges of a print
+    with a line in it can cross there.
+    """
+    reach = GAP_FOLLOW_DRIFT_MM * per_mm + max(1.0, SHADOW_MAX_MM * per_mm)
+    slant = math.sin(math.radians(GAP_CROSS_MIN_DEGREES))
+    ends: dict[int, list[float]] = {-1: [], 1: []}
+    for number, (a, b) in enumerate(lines, start=1):
+        if number in skip:
+            continue
+        span = float(np.linalg.norm(b - a))
+        da, db = float((a - tip) @ across), float((b - tip) @ across)
+        if span < 1.0 or abs(da - db) < slant * span:
+            continue
+        for end, d, far in ((a, da, db), (b, db, da)):
+            place = float((end - tip) @ along)
+            if abs(d) <= reach < abs(far) and -length + 2 * reach <= place <= stop + reach:
+                ends[1 if far > 0 else -1].append(place)
+    if other == 0:
+        side = _turn_side(lid, tip + stop * along, along, across, per_mm)
+        if side:
+            ends[side].append(stop)
+    if _starts_at_turn(lid, broad, tail, along, across, per_mm):
+        for t in range(int(math.ceil(reach)) + 1):
+            x, y = np.floor(tail - t * along).astype(int)
+            if 0 <= x < lid.shape[1] and 0 <= y < lid.shape[0] and broad[y, x]:
+                side = _turn_side(lid, tail - t * along, -along, across, per_mm)
+                if side:
+                    ends[side].append(-length)
+                break
+    return any(abs(p - q) > reach for p in ends[-1] for q in ends[1])
+
+
+def _turn_side(lid: np.ndarray, end: np.ndarray, along: np.ndarray, across: np.ndarray,
+               per_mm: float) -> int:
+    """The side (sign along across) on which the print ends where the outline
+    turns at end (see _outline_turns), or 0 when it does not turn there."""
+    h, w = lid.shape
+    m = int(round(CUT_CORNER_MM * per_mm))
+    looks = []
+    for sign in (-1.0, 1.0):
+        seen = []
+        for depth in (0.25, 0.5):
+            for t in range(-m, m + 1):
+                x, y = np.floor(end + t * along + sign * depth * GAP_MAX_MM * per_mm
+                                * across).astype(int)
+                if not (0 <= x < w and 0 <= y < h):
+                    return 0
+                seen.append(bool(lid[y, x]))
+        looks.append(seen)
+    for i, sign in ((0, -1), (1, 1)):
+        if looks[i][-1] and not any(looks[1 - i]):
+            return sign
+    return 0
+
+
+def _starts_at_turn(lid: np.ndarray, broad: np.ndarray, tail: np.ndarray, along: np.ndarray,
+                    across: np.ndarray, per_mm: float) -> bool:
+    """True when a gap line that runs along from tail starts where the
+    outline of the prints turns, as a wedge of lid between two prints that
+    touch opens onto the lid beside a corner of one of them.
+
+    The open lid is looked for behind tail, within the GAP_FOLLOW_DRIFT_MM
+    a gap may drift (and the SHADOW_MAX_MM of an edge and its shadow);
+    there the outline must turn (see _outline_turns).
+    """
+    h, w = lid.shape
+    reach = GAP_FOLLOW_DRIFT_MM * per_mm + max(1.0, SHADOW_MAX_MM * per_mm)
+    for t in range(int(math.ceil(reach)) + 1):
+        x, y = np.floor(tail - t * along).astype(int)
+        if not (0 <= x < w and 0 <= y < h):
+            return False
+        if broad[y, x]:
+            return _outline_turns(lid, tail - t * along, -along, across, per_mm)
+    return False
+
+
+def _outline_turns(lid: np.ndarray, end: np.ndarray, along: np.ndarray, across: np.ndarray,
+                   per_mm: float) -> bool:
+    """True when the outline of the prints turns where a cut meets the open lid.
+
+    end: where the cut, running along, meets the open lid. Just past end
+    the lid shows on one side of the cut, and on the other side the paper
+    goes on, with no lid across it from CUT_CORNER_MM before end to
+    CUT_CORNER_MM past it, a quarter and a half of GAP_MAX_MM away from
+    the cut: one print ends there and the print beside it goes on.
+    Where a print only starts past a strip of lid there, it is another
+    print, and the outline of the stretch is straight.
+    """
+    h, w = lid.shape
+    m = int(round(CUT_CORNER_MM * per_mm))
+    looks = []
+    for sign in (-1.0, 1.0):
+        seen = []
+        for depth in (0.25, 0.5):
+            for t in range(-m, m + 1):
+                x, y = np.floor(end + t * along + sign * depth * GAP_MAX_MM * per_mm
+                                * across).astype(int)
+                if not (0 <= x < w and 0 <= y < h):
+                    return False
+                seen.append(bool(lid[y, x]))
+        looks.append(seen)
+    return any(looks[i][-1] and not any(looks[1 - i]) for i in (0, 1))
+
+
 def _bright_line_color(small: np.ndarray, per_mm: float) -> np.ndarray | None:
     """The color of the thin straight bright lines of a scan, or None.
 
@@ -8018,7 +8647,7 @@ def _anchored_seam(pixels: np.ndarray, exposed: np.ndarray, start: np.ndarray,
 
 
 def _find_gaps(pixels: np.ndarray, nominal_dpi: float,
-               tilts: tuple[float, ...] = ()) -> _Gaps | None:
+               tilts: tuple[float, ...] = (), recover: bool = False) -> _Gaps | None:
     """Find the straight gaps between prints that lie close together.
 
     Prints packed onto the glass leave gaps of about 1 mm, or none: too
@@ -8073,12 +8702,27 @@ def _find_gaps(pixels: np.ndarray, nominal_dpi: float,
         slow = _lid_surface(work, bg, spread, band, work_dpi)[0] - bg[None, None, :]
         slow = cv2.resize(slow, (w, h), interpolation=cv2.INTER_LINEAR)
         small = small - slow.reshape(h, w, -1)
+    # The color of the bright lines, when it is a candidate, is the last
+    # one. The lid is the lightest surface of a scan, and close to gray. A
+    # bright line color further from gray than two lid colors may differ
+    # (LID_GROUP_LEVELS) and darker than a color already seen (other than
+    # the default white level) by more than GAP_LID_TOLERANCE, such as the
+    # pink of a striped blind next to a lid strip along a scan edge, then
+    # only counts with lines that cross the scan. A warm lid in the shade
+    # of the prints beside it, a gray line, or a paper-white collage
+    # divider is weighed as before.
+    from_lines = None
     if not is_background:
+        seen = [color for color in colors
+                if np.abs(color - GAP_WHITE_LID_LEVEL).max() > 0.0]
         bright = _bright_line_color(small, per_mm)
         if (bright is not None and float(bright.mean()) >= DARK_BACKGROUND_LEVEL
                 and all(np.abs(bright - color).max() > GAP_LID_TOLERANCE / 2.0
                         for color in colors)):
             colors.append(bright)
+            if recover and _tint(bright) > LID_GROUP_LEVELS and any(
+                    float(color.mean() - bright.mean()) > GAP_LID_TOLERANCE for color in seen):
+                from_lines = len(colors) - 1
     for color in colors:
         lid = (_channel_max(np.abs(small - color[None, None, :])) <= GAP_LID_TOLERANCE)
         lids.append(lid)
@@ -8105,13 +8749,22 @@ def _find_gaps(pixels: np.ndarray, nominal_dpi: float,
         # glass, is paper. With either the band stays the lid.
         four_sides = _on_four_sides(measured[2])
 
-        def gap_length(color: np.ndarray, mask: np.ndarray) -> tuple[float, list]:
-            """Length of the gap lines that a lid color makes by itself, and the lines."""
-            replaces_even_band = (spread <= GAP_BAND_SURE_SPREAD
-                                  and np.abs(color - background).max() > GAP_LID_TOLERANCE / 2.0
-                                  and (four_sides
-                                       or _hue_apart(background, color) <= LID_GROUP_LEVELS
-                                       or _tint(color) >= _tint(background)))
+        def gap_length(color: np.ndarray, mask: np.ndarray,
+                       only_lines: bool = False) -> tuple[float, list]:
+            """Length of the gap lines that a lid color makes by itself, and the lines.
+
+            only_lines: True for the color of the bright lines when the band
+            showed an even color of its own. That color was seen at a scan
+            edge, and the bright lines may all lie in one picture, such as
+            a striped blind or a fence. Only lines that cross from one scan
+            border to another then count for it, as against an even band.
+            """
+            replaces_even_band = only_lines or (
+                spread <= GAP_BAND_SURE_SPREAD
+                and np.abs(color - background).max() > GAP_LID_TOLERANCE / 2.0
+                and (four_sides
+                     or _hue_apart(background, color) <= LID_GROUP_LEVELS
+                     or _tint(color) >= _tint(background)))
             places = _line_proposals(mask, mask, centers, min_len, break_len, same)
             total = 0.0
             counted = []
@@ -8134,7 +8787,8 @@ def _find_gaps(pixels: np.ndarray, nominal_dpi: float,
                 counted.append((start, end))
             return total, counted
 
-        found = [gap_length(color, mask) for color, mask in zip(colors, thins)]
+        found = [gap_length(color, mask, index == from_lines)
+                 for index, (color, mask) in enumerate(zip(colors, thins))]
         lengths = [total for total, _ in found]
         best = int(np.argmax(lengths))
         thin, all_lid = thins[best], lids[best]
@@ -8316,8 +8970,23 @@ def _find_gaps(pixels: np.ndarray, nominal_dpi: float,
                 a, b = joined
                 anchored.append((a * scale, b * scale))
                 segments.append((a * scale, b * scale, False, False))
+    on_lines = [(a / scale, b / scale, mostly_lid) for a, b, mostly_lid, _ in segments]
+    continued = set()
+    narrow = (all_lid | thin) & ~(all_lid & ~thin)
+    walks = _continued_cuts(small, all_lid | thin, all_lid & ~thin, on_lines, per_mm) if recover else []
+    for a, b in walks:
+        continued.add(len(segments))
+        # A stretch that is mostly narrow lid, such as the end of a gap that
+        # the gap line stopped short of, counts as lid like any gap line.
+        span = float(np.linalg.norm(b - a))
+        on = _sample_strip(narrow.astype(np.uint8), a, (b - a) / max(span, 1e-6),
+                           np.array([-(b - a)[1], (b - a)[0]]) / max(span, 1e-6),
+                           max(1, int(span)), -1, 2, cv2.INTER_NEAREST).any(axis=0)
+        segments.append((a * scale, b * scale, bool(on.mean() >= 0.5), False))
     gaps = _Gaps(segments, lid, spread, thin, per_mm, other_lid and lid is not None,
                  all_lid & ~thin)
+    gaps.recover = recover
+    gaps.continued = continued
     gaps.anchored = anchored
     gaps.slope = lid_slope
     gaps.bare = bare if other_lid else None
@@ -9010,7 +9679,7 @@ def _two_sheets(pixels: np.ndarray, a: PhotoBox, b: PhotoBox, others: list[Photo
 
 
 def _judge_cuts(pixels: np.ndarray, first: DetectResult, second: DetectResult,
-                dpi: float, size_dpi: float | None = None, seams=()) -> None:
+                dpi: float, size_dpi: float | None = None, seams=(), pixel_height: float = 1.0) -> None:
     """Check the cuts of the second look through photos of the first look.
 
     A photo of the first look that is not doubted to be several photos may
@@ -9120,6 +9789,9 @@ def _judge_cuts(pixels: np.ndarray, first: DetectResult, second: DetectResult,
                 + [replace(whole, warnings=list(whole.warnings), doubts=list(whole.doubts))])
         elif "strip" in said:
             whole.doubts.append(DOUBT_GAP_INSIDE)
+            if (any("unclear" in verdicts for _, _, verdicts, _ in cuts)
+                    and _aspect_rules_out_one(whole, parts, pixel_height, dpi)):
+                continue
             for photo in parts:
                 photo.doubts.append(DOUBT_MAY_BE_ONE)
         else:
@@ -9254,7 +9926,9 @@ def _one_print_size(box: PhotoBox, dpi: float, parts: tuple[PhotoBox, ...] = ())
 
 def _join_one_sheet(pixels: np.ndarray, result: DetectResult, dpi: float | None,
                     nominal_dpi: float, split: _Split | None = None,
-                    apart: list[list[PhotoBox]] = (), seams=()) -> DetectResult:
+                    apart: list[list[PhotoBox]] = (), seams=(),
+                    unsure_partners: dict[int, set[int]] | None = None,
+                    pixel_height: float = 1.0) -> DetectResult:
     """Join photos that are parts of one sheet, in place.
 
     Each pair of photos that lie side by side is checked against the paper
@@ -9305,6 +9979,7 @@ def _join_one_sheet(pixels: np.ndarray, result: DetectResult, dpi: float | None,
         joined = False
         unsure = []
         opened = []
+        excluded_by_aspect = set()
         photos = result.photos
         for i, a in enumerate(photos):
             for b in photos[i + 1:]:
@@ -9351,6 +10026,9 @@ def _join_one_sheet(pixels: np.ndarray, result: DetectResult, dpi: float | None,
                             opened.append((a, b))
                         else:
                             unsure.append((a, b))
+                            if said == "unclear" and _aspect_rules_out_one(
+                                    whole, [a, b], pixel_height, nominal_dpi):
+                                excluded_by_aspect.add((id(a), id(b)))
                         continue
                     whole.doubts = [doubt for doubt in whole.doubts
                                     if doubt not in (DOUBT_CUT_CROSSES, DOUBT_MAY_BE_ONE)
@@ -9386,6 +10064,17 @@ def _join_one_sheet(pixels: np.ndarray, result: DetectResult, dpi: float | None,
                 unsure.remove(pair)
                 opened.append(pair)
                 found = True
+    # Keep all measured strips available to the grid checks above. The
+    # shape of one pair alone supplies no evidence about its neighbours.
+    unsure = [(a, b) for a, b in unsure if (id(a), id(b)) not in excluded_by_aspect]
+    if unsure_partners is not None:
+        # A doubt from an earlier check has no known partner here. Record
+        # only doubts introduced by these particular measured pairs.
+        for first, second in unsure:
+            if DOUBT_MAY_BE_ONE not in first.doubts:
+                unsure_partners.setdefault(id(first), set()).add(id(second))
+            if DOUBT_MAY_BE_ONE not in second.doubts:
+                unsure_partners.setdefault(id(second), set()).add(id(first))
     for pair in unsure:
         for photo in pair:
             if DOUBT_MAY_BE_ONE not in photo.doubts:
@@ -9970,12 +10659,14 @@ def _output_order(boxes: list[PhotoBox]) -> list[PhotoBox]:
 
 
 @_keeps_scan_results
-def detect_photos(pixels: np.ndarray, dpi: float | None) -> DetectResult:
+def detect_photos(pixels: np.ndarray, dpi: float | None, *, pixel_height: float = 1.0) -> DetectResult:
     """Find every photo in a scan.
 
     pixels: (H, W) grayscale or (H, W, 3) RGB, uint8 or uint16.
     dpi: scan resolution, or None when unknown. Without it the size check is
         skipped and the minimum size rule uses the scan area.
+
+    pixel_height is the physical height of a pixel divided by its width.
 
     The photos come back in output order with warnings and doubts filled in.
 
@@ -10002,10 +10693,55 @@ def detect_photos(pixels: np.ndarray, dpi: float | None) -> DetectResult:
     if dpi is not None and dpi <= 0:
         dpi = None
     nominal_dpi = _nominal_dpi(pixels.shape, dpi)
-    result, split, gaps = _two_looks(pixels, dpi, nominal_dpi)
-    tapered = _split_tapered_gaps(pixels, dpi, nominal_dpi, result, gaps)
-    result = _join_one_sheet(pixels, result, dpi, nominal_dpi, split, tapered,
-                             () if gaps is None or split is None else gaps.anchored)
+    result, gaps = _separate_regions(pixels, dpi, nominal_dpi, pixel_height=pixel_height)
+    retained_cut_doubts = []
+    # A second attempt to carry a gap past its tip needs an independently
+    # measured paper size. Without at least two references, a collage cut
+    # into equal halves can make its own apparent print format.
+    references = [p for p in result.photos if not JOINED_DOUBTS.intersection(p.doubts)]
+    if (not result.background_is_dark and len(references) >= 2
+            and len(references) < len(result.photos)):
+        candidate, candidate_gaps = _separate_regions(pixels, dpi, nominal_dpi, recover=True, pixel_height=pixel_height)
+        recovered = _recovered_prints(result.photos, candidate.photos, nominal_dpi,
+                                      candidate_gaps.unsure_partners if candidate_gaps is not None else None)
+        if (recovered is not None and candidate_gaps is not None
+                and _keeps_visible_paper(result.photos, recovered, gaps, candidate_gaps, pixels.shape)
+                and _separated_by_shade(result.photos, recovered, pixels, nominal_dpi, candidate_gaps)):
+            # Keep independent crops at their original corners, including
+            # the doubt on both ends of any newly measured uncertain pair.
+            for measured, kept in zip(candidate.photos, recovered):
+                if DOUBT_CUT_CROSSES in measured.doubts and DOUBT_CUT_CROSSES not in kept.doubts:
+                    retained_cut_doubts.append(kept)
+                if DOUBT_MAY_BE_ONE in measured.doubts and DOUBT_MAY_BE_ONE not in kept.doubts:
+                    kept.doubts.append(DOUBT_MAY_BE_ONE)
+            candidate.photos = _output_order(recovered)
+            result, gaps = candidate, candidate_gaps
+    if (nominal_dpi <= GAP_DPI and gaps is not None and not result.background_is_dark
+            and any(DOUBT_CUT_CROSSES in p.doubts for p in result.photos)):
+        if len(result.photos) >= 3:
+            _low_resolution_pairs(pixels, dpi, nominal_dpi, result, gaps)
+        nested = any(_inside_box(p, [q for q in result.photos if q is not p]) for p in result.photos)
+        if nested:
+            candidate, better_gaps = _separate_regions(pixels, dpi, nominal_dpi, recover=True, pixel_height=pixel_height)
+            if better_gaps is not None:
+                intermediate = list(candidate.photos)
+                tolerance = GAP_MAX_MM * nominal_dpi / MM_PER_INCH / 2
+                for i, child in enumerate(intermediate):
+                    matches = [p for p in result.photos if not JOINED_DOUBTS.intersection(p.doubts)
+                               and np.linalg.norm(child.corners() - p.corners(), axis=1).max() <= tolerance]
+                    if len(matches) == 1:
+                        intermediate[i] = matches[0]
+                # The carried gap must explain an interruption in bare lid on
+                # this first partition. Inspect a remaining pair on its own seam.
+                if _separated_by_shade(result.photos, intermediate, pixels, nominal_dpi, better_gaps):
+                    before = len(candidate.photos)
+                    _low_resolution_pairs(pixels, dpi, nominal_dpi, candidate, better_gaps)
+                    if len(candidate.photos) > before:
+                        checked = _supported_layout(pixels, result, candidate, better_gaps, nominal_dpi)
+                        if checked is not None and _keeps_visible_paper(
+                                result.photos, checked, gaps, better_gaps, pixels.shape):
+                            candidate.photos = _output_order(checked)
+                            result, gaps = candidate, better_gaps
     if not result.background_is_dark:
         for photo in result.photos:
             others = [other for other in result.photos if other is not photo]
@@ -10022,12 +10758,607 @@ def detect_photos(pixels: np.ndarray, dpi: float | None) -> DetectResult:
                   or _bordered_pair(pixels, photo, dpi, nominal_dpi)):
                 photo.doubts.append(DOUBT_GAP_INSIDE)
     if not result.background_is_dark:
+        _cut_runs_on(result.photos, nominal_dpi)
+    if not result.background_is_dark:
         _left_out_doubts(result, pixels.shape, dpi, nominal_dpi)
         _photos_inside_photos(result)
         if (gaps is not None and gaps.other_lid and gaps.lid is not None
                 and _picture_left_at_edge(pixels, result.photos, gaps.lid, nominal_dpi)):
             result.doubts.append(DOUBT_EDGE_PICTURE_LEFT)
+    # The retry can reveal that a cut crosses a picture on a retained
+    # print. Keep that measurement without suppressing the separate seam
+    # and low-resolution checks above, which also inspect its doubts.
+    for photo in retained_cut_doubts:
+        photo.doubts.append(DOUBT_CUT_CROSSES)
+    for photo in result.photos:
+        if _exceeds_print_aspect(photo, pixel_height):
+            photo.doubts.append(DOUBT_PRINT_ASPECT)
     return result
+
+
+def _separate_regions(pixels: np.ndarray, dpi: float | None, nominal_dpi: float,
+                      recover: bool = False, pixel_height: float = 1.0) -> tuple[DetectResult, _Gaps | None]:
+    """Separate the regions and put parts of one sheet back together."""
+    result, split, gaps = _two_looks(pixels, dpi, nominal_dpi, recover, pixel_height)
+    tapered = _split_tapered_gaps(pixels, dpi, nominal_dpi, result, gaps)
+    result = _join_one_sheet(pixels, result, dpi, nominal_dpi, split, tapered,
+                             () if gaps is None or split is None else gaps.anchored,
+                             gaps.unsure_partners if recover and gaps is not None else None, pixel_height)
+    return result, gaps
+
+
+def _half_seam(pixels: np.ndarray, box: PhotoBox, per_mm: float):
+    """Fit a possible seam between two equal prints at low resolution.
+
+    At the sampling limit a paper edge can disappear in individual columns.
+    Average the ridge and change in each stretch separately. Look for a
+    straight line supported in every stretch, with an actual ridge brighter
+    or darker than both pictures over at least half its length.
+    """
+    index = 0 if box.height > box.width else 2
+    _, along, inward, length = _side_frames(box.center, box.width, box.height, box.angle)[index]
+    bins = 2 * SEAM_SECTIONS
+    stretch = int((1 - 2 * CORNER_SKIP_FRACTION) * length) // bins
+    if stretch < 4:
+        return None
+    use = stretch * bins
+    center = np.asarray(box.center)
+    reach = round(GAP_MAX_MM * per_mm)
+    if reach < 3:
+        return None
+    strip = _sample_strip(pixels, center - along * use / 2, along, inward, use, -reach, reach + 1)
+    if strip is None:
+        return None
+    strip = strip.astype(np.float32) * _level_scale(pixels)
+    if strip.ndim == 2:
+        strip = strip[:, :, None]
+    step = max(1, round(GAP_SEAM_SIDE_MM * per_mm))
+    before, middle, after = strip[:-2 * step], strip[step:-step], strip[2 * step:]
+    ridge = np.maximum(middle - np.maximum(before, after), np.minimum(before, after) - middle).max(axis=2)
+    change = np.abs(before - after).max(axis=2) / 2
+
+    def scores(measure):
+        mean = measure.reshape(len(measure), bins, stretch).mean(axis=2)
+        return mean / np.maximum(GAP_SEAM_MIN_LEVELS, SEAM_PEAK_FACTOR * np.median(mean, axis=0))
+
+    line = scores(ridge)
+    both = scores(np.maximum(change, ridge))
+    slopes = np.tan(np.deg2rad(np.arange(-GAP_SCAN_RANGE, GAP_SCAN_RANGE + GAP_SCAN_STEP / 2,
+                                         GAP_SCAN_STEP)))
+    offsets = np.arange(-reach // 2, reach // 2 + 1)
+    places = (np.arange(bins) + 0.5) * stretch - use / 2
+    rows = np.rint(slopes[:, None, None] * places + offsets[None, :, None]).astype(int) + reach - step
+    valid = ((rows >= 0) & (rows < len(line))).all(axis=2)
+    rows = rows.clip(0, len(line) - 1)
+    choices = both[rows, np.arange(bins)]
+    ridges = line[rows, np.arange(bins)]
+    valid &= (choices >= 1).all(axis=2) & ((ridges >= 1).mean(axis=2) >= 0.5)
+    if not valid.any():
+        return None
+    weight = np.mean(np.minimum(choices, SEAM_FACTOR), axis=2) + np.mean(np.minimum(ridges, SEAM_FACTOR), axis=2)
+    si, oi = np.unravel_index(np.where(valid, weight, -np.inf).argmax(), valid.shape)
+    center = center + offsets[oi] * inward
+    half = (along + slopes[si] * inward) * length / 2
+    a, b = center - half, center + half
+    fitted = _fit_seam_between(pixels, a, b, per_mm, 1, reach)
+    return (a, b) if fitted is None else fitted
+
+
+def _outer_line(pixels, frame, lid, origin, along, across, dpi, threshold):
+    """Fit the lid-to-paper transition on a side, excluding off-glass samples."""
+    middle, axis, inward, length = frame
+    per_mm = dpi / MM_PER_INCH
+    n = int(length * (1 - 2 * CORNER_SKIP_FRACTION))
+    margin = int(math.ceil(GAP_MAX_MM * per_mm / 2))
+    gap = max(1, int(round(SHADOW_MAX_MM * per_mm / 2)))
+    if n < EDGE_SAMPLES_PER_SIDE or margin <= gap:
+        return None
+    start = middle - axis * n / 2
+    strip = _sample_strip(pixels, start, axis, inward, n, -margin, margin + 1,
+                          border_value=0)
+    if strip is None:
+        return None
+    if strip.ndim == 2:
+        strip = strip[:, :, None]
+    dist = np.abs(strip.astype(np.float32) * _level_scale(pixels) - lid).max(axis=2)
+    # A transition from exposed lid toward paper must keep the same polarity
+    # on either side over half a shadow width. The facing edge of a neighboring
+    # sheet has the opposite polarity.
+    center = dist[gap:-gap]
+    hits = ((dist[:-2 * gap] <= threshold) & (center <= threshold)
+            & (dist[gap + 1:len(dist) - gap + 1] > threshold)
+            & (dist[2 * gap:] > threshold))
+    rows = np.arange(len(hits)) + gap - margin + 0.5
+    nearest = np.argmin(np.where(hits, np.abs(rows[:, None]), np.inf), axis=0)
+    accepted = hits.any(axis=0)
+    points = start + (np.arange(n) + 0.5)[:, None] * axis + rows[nearest, None] * inward
+    h, w = pixels.shape[:2]
+    for ends in (points - inward * gap, points + inward * gap):
+        accepted &= ((ends[:, 0] >= 0) & (ends[:, 0] < w)
+                     & (ends[:, 1] >= 0) & (ends[:, 1] < h))
+    if accepted.sum() < n / 2:
+        return None
+    offset = points[accepted] - origin
+    fit = _fit_line(offset @ across, offset @ along, 1.0)
+    if fit is None or fit[2].sum() < n / 2:
+        return None
+    return fit[0], fit[1], length
+
+
+def _separate_outlines(pixels, first, second, gaps, dpi):
+    """Check for an actual step or different tilts of the two outer paper sides.
+
+    A divider inside one rectangular print cannot change its long exterior
+    edge. Require the lid-to-paper crossings to disagree in the same direction
+    both at the lid threshold and deeper in the shadow. Half of each side
+    must contribute to each independent straight-line fit.
+    """
+    if gaps.lid is None:
+        return False
+    across, along, _ = _facing_ends(first, second)
+    origin = (np.asarray(first.center) + second.center) / 2
+    step = max(GAP_STEP_MM * dpi / MM_PER_INCH, GAP_STEP_PX)
+    frames = [_side_frames(p.center, p.width, p.height, p.angle) for p in (first, second)]
+    for sign in (-1, 1):
+        sides = [min(edges, key=lambda f: (f[2] @ along) * sign) for edges in frames]
+        observations = []
+        # A pale margin may have little contrast to the lid. Check a range
+        # from bare lid through its shadow. The measured step or kink must
+        # persist at several levels spread over half the lid tolerance and
+        # agree to within the uncertainty of a fitted edge.
+        for level in np.linspace(GAP_LID_TOLERANCE / 2, 2 * GAP_LID_TOLERANCE, 7):
+            fits = [_outer_line(pixels, frame, gaps.lid, origin, along, across, dpi, level)
+                    for frame in sides]
+            if all(fit is not None for fit in fits):
+                a, b = fits
+                observations.append((level, a[0] - b[0], (a[1] - b[1]) * min(a[2], b[2])))
+        if len(observations) < 3:
+            continue
+        levels, shifts, turns = np.asarray(observations).T
+        if np.ptp(levels) < GAP_LID_TOLERANCE / 2:
+            continue
+        for change in (shifts, turns):
+            if (np.ptp(change) <= step and (change.min() > step or change.max() < -step)):
+                return True
+    return False
+
+
+def _low_resolution_pairs(pixels, dpi, nominal_dpi, result, gaps):
+    """Split an oversized box only if the new parts show independent paper edges."""
+    per_mm = nominal_dpi / MM_PER_INCH
+    trials = []
+    for box in result.photos:
+        if DOUBT_CUT_CROSSES not in box.doubts:
+            continue
+        long = max(box.width, box.height)
+        # A half must be tall enough to be a print, as for every gap cut.
+        if long / 2 < JOINED_PART_MIN_INCHES * nominal_dpi:
+            continue
+        trial = _half_seam(pixels, box, per_mm)
+        if trial is not None:
+            trials.append((box, *trial))
+    if not trials:
+        return
+    finish = len(gaps.segments)
+    try:
+        gaps.segments.extend((a, b, False, False) for _, a, b in trials)
+        candidate, look = _detect(pixels, dpi, nominal_dpi, gaps)
+    finally:
+        del gaps.segments[finish:]
+    if not look.was_cut:
+        return
+    replacements = {}
+    for box, start, end in trials:
+        parts = _inside_box(box, candidate.photos)
+        if len(parts) != 2:
+            continue
+        if not _reaches_old_edges(box, parts, GAP_MAX_MM * per_mm / 2):
+            continue
+        first, second = parts
+        # The facing sides must run along the proposed seam. A second
+        # proposal in an overlapping coarse box can change the other cuts.
+        _, _, ends = _facing_ends(first, second)
+        tangent = (end - start) / np.linalg.norm(end - start)
+        normal = np.array([-tangent[1], tangent[0]])
+        if any(abs(float(((own + other) / 2 - start) @ normal)) > GAP_SAME_MM * per_mm
+               for own, other, _ in ends):
+            continue
+        others = [p for p in candidate.photos if p is not first and p is not second]
+        said = _two_sheets(pixels, first, second, others, nominal_dpi, everywhere=True)
+        if said == "two" or (said not in ("one", "same", None)
+                             and _separate_outlines(pixels, first, second, gaps, nominal_dpi)):
+            replacements[id(box)] = parts
+    if not replacements:
+        return
+    # Keep all original rectangles except confirmed pairs. A pack must have
+    # at least one independently found rectangle outside any proposed pair.
+    kept = [box for box in result.photos if id(box) not in replacements]
+    pieces = [piece for parts in replacements.values() for piece in parts]
+    if not kept or len({id(piece) for piece in pieces}) != len(pieces):
+        return
+    recovered = [p for box in result.photos for p in replacements.get(id(box), [box])]
+    if _keeps_visible_paper(result.photos, recovered, gaps, gaps, pixels.shape):
+        result.photos = _output_order(recovered)
+
+
+def _reaches_old_edges(box: PhotoBox, inside: list[PhotoBox], tolerance: float) -> bool:
+    """The retained prints together reach every measured side of the old region."""
+    if not inside:
+        return False
+    corners = np.concatenate([piece.corners() for piece in inside])
+    for middle, _, inward, _ in _side_frames(box.center, box.width, box.height, box.angle):
+        if ((corners - middle) @ inward).min() > tolerance:
+            return False
+    return True
+
+
+def _supported_layout(pixels: np.ndarray, original: DetectResult, candidate: DetectResult,
+                      gaps: _Gaps, dpi: float) -> list[PhotoBox] | None:
+    """Check the shapes and measured paper boundaries of a new partition of nested boxes."""
+    if len(candidate.photos) <= len(original.photos):
+        return None
+    for photo in candidate.photos:
+        if _inside_box(photo, [other for other in candidate.photos if other is not photo]):
+            return None
+    tolerance = GAP_MAX_MM * dpi / MM_PER_INCH / 2
+    kept = {}
+    hosts = []
+    for old in original.photos:
+        members = _inside_box(old, candidate.photos)
+        matches = [p for p in members
+                   if np.linalg.norm(p.corners() - old.corners(), axis=1).max() <= tolerance]
+        if matches:
+            if len(matches) != 1 or id(matches[0]) in kept:
+                return None
+            kept[id(matches[0])] = old
+        elif JOINED_DOUBTS.intersection(old.doubts) and len(members) >= 2:
+            if not _reaches_old_edges(old, members, tolerance):
+                return None
+            hosts.append(old)
+        else:
+            return None
+    references = [p for p in kept.values() if not JOINED_DOUBTS.intersection(p.doubts)]
+    if not hosts or not references:
+        return None
+    pieces = [p for p in candidate.photos if id(p) not in kept]
+    if any(len(_inside_box(host, pieces)) < 2 for host in hosts):
+        return None
+    sizes = np.array([sorted((p.width, p.height)) for p in references])
+    for piece in pieces:
+        owners = [host for host in hosts if _inside_box(host, [piece])]
+        if len(owners) != 1:
+            return None
+        size = sorted((piece.width, piece.height))
+        if not (np.abs(sizes - size).max(axis=1) <= tolerance).any():
+            return None
+    # Every proposed print must connect to a retained sheet by a measured
+    # run of shadowed lid, an open paper gap, or a change in the outer edge.
+    small = _gap_copy(pixels, dpi)
+    if gaps.slope is not None:
+        small = small - gaps.slope
+    scale = np.asarray(small.shape[1::-1]) / np.asarray(pixels.shape[1::-1])
+    connected = set(kept)
+    for _ in pieces:
+        last = len(connected)
+        for i, first in enumerate(candidate.photos):
+            for second in candidate.photos[i + 1:]:
+                if (id(first) in connected) == (id(second) in connected):
+                    continue
+                others = [p for p in candidate.photos if p is not first and p is not second]
+                evidence = _two_sheets(pixels, first, second, others, dpi, everywhere=True)
+                if evidence in (None, "one", "same"):
+                    continue
+                if (evidence == "two" or _separate_outlines(pixels, first, second, gaps, dpi)
+                        or _shaded_gap_between(first, second, small, gaps.lid, scale, gaps.per_mm)):
+                    connected.update((id(first), id(second)))
+        if len(connected) == last:
+            break
+    if len(connected) != len(candidate.photos):
+        return None
+    return [kept.get(id(p), p) for p in candidate.photos]
+
+
+def _recovered_prints(original: list[PhotoBox], candidate: list[PhotoBox],
+                      nominal_dpi: float,
+                      unsure_partners: dict[int, set[int]] | None = None) -> list[PhotoBox] | None:
+    """Replace only doubtful regions and preserve each previously found whole print.
+
+    A new partition can split a photo along one of its own picture lines.
+    Require each new piece to have both dimensions of a whole photo already
+    found independently, with at least two reference prints on the scan.
+    Check that every old box survives or is covered by the new parts.
+    """
+    if len(candidate) <= len(original):
+        return None
+    tolerance = GAP_MAX_MM * nominal_dpi / MM_PER_INCH / 2.0
+    matches = {}
+    regions = []
+    for old in original:
+        # A surviving box has the same four corners, within half a gap
+        # width. Return its original crop, including its measured tilt.
+        corners = old.corners()
+        matching = [i for i, photo in enumerate(candidate)
+                    if np.linalg.norm(photo.corners() - corners, axis=1).max() <= tolerance]
+        if matching:
+            if len(matching) != 1 or matching[0] in matches:
+                return None
+            matches[matching[0]] = old
+        elif JOINED_DOUBTS.intersection(old.doubts):
+            regions.append(old)
+        else:
+            return None
+    references = [p for p in matches.values() if not JOINED_DOUBTS.intersection(p.doubts)]
+    if len(references) < 2 or not regions:
+        return None
+    pieces = [p for i, p in enumerate(candidate) if i not in matches]
+    for region in regions:
+        # A joined region may also surround a previously separate print.
+        # Those reference boxes alone cannot account for the region. Its
+        # new parts must reach the old extent in all four directions.
+        inside = _inside_box(region, pieces)
+        if len(inside) < 2:
+            return None
+        corners = np.concatenate([p.corners() for p in _inside_box(region, candidate)])
+        for middle, _, inward, _ in _side_frames(region.center, region.width,
+                                                  region.height, region.angle):
+            if ((corners - middle) @ inward).min() > tolerance:
+                return None
+    preserved = {id(candidate[i]) for i in matches}
+    for photo in pieces:
+        # The ordinary paper-edge check can still find that a proposed
+        # separation may divide one sheet. Its pieces cannot confirm a
+        # recovery built from that same uncertain line.
+        if DOUBT_MAY_BE_ONE in photo.doubts:
+            partners = unsure_partners.get(id(photo)) if unsure_partners else None
+            if not partners or not partners <= preserved:
+                return None
+        if not any(_inside_box(region, [photo]) for region in regions):
+            return None
+        # A print running off the scan only establishes its visible width
+        # and height in this orientation. Only fully visible prints can
+        # confirm a paper size after a quarter turn.
+        sizes = [(other.width, other.height) for other in references]
+        if not photo.touches_border:
+            sizes.extend((other.height, other.width) for other in references
+                         if not other.touches_border)
+        if not any(abs(photo.width - width) <= tolerance and abs(photo.height - height) <= tolerance
+                   for width, height in sizes):
+            return None
+    return [matches.get(i, photo) for i, photo in enumerate(candidate)]
+
+
+def _shaded_gap_between(first: PhotoBox, second: PhotoBox, small: np.ndarray,
+                        lid: np.ndarray, scale: np.ndarray, per_mm: float,
+                        extensions=()) -> bool:
+    """Look between the facing edges for a strip of lid shaded by both sheets."""
+    outward, along, ends = _facing_ends(first, second)
+    own_start, other_start, _ = ends[0]
+    own_end, other_end, _ = ends[1]
+    other_side = other_end - other_start
+    span = float(other_side @ along)
+    if span <= 0 or abs(float(other_side @ outward)) > span * math.tan(math.radians(GAP_SCAN_RANGE)):
+        return False
+    # The print rows can be staggered. Sample only the length both edges share.
+    first_other = float((other_start - own_start) @ along)
+    low = max(0.0, first_other)
+    high = min(float((own_end - own_start) @ along), first_other + span)
+    if high <= low:
+        return False
+    along_ends = np.array([low, high])[:, None]
+    own = own_start + along_ends * along
+    other = other_start + (along_ends - first_other) * (other_side / span)
+    if np.max(np.abs((other - own) @ outward)) * scale.max() > GAP_MAX_MM * per_mm:
+        return False
+    start, end = (own + other) * scale / 2.0
+    length = float(np.linalg.norm(end - start))
+    if length <= GAP_BREAK_MM * per_mm:
+        return False
+    along = (end - start) / length
+    # An independently verified extension covering these facing edges
+    # directly measures their divider. Both spans must coincide: a long
+    # walk somewhere along a row cannot establish each pair in the row.
+    across = np.array([-along[1], along[0]])
+    for extension in extensions:
+        offset = extension - start
+        if np.max(np.abs(offset @ across)) > SHADOW_MAX_MM * per_mm:
+            continue
+        lo, hi = sorted(offset @ along)
+        overlap = min(hi, length) - max(lo, 0)
+        if overlap >= GAP_SCAN_SHARE * max(hi - lo, length):
+            return True
+    supported = _shaded_lid_profile(small, lid, start, along, outward, int(length), per_mm)
+    return supported.mean() >= 0.5 and _long_shaded_run(supported, per_mm)
+
+
+def _shaded_lid_profile(small: np.ndarray, lid: np.ndarray, start: np.ndarray,
+                        along: np.ndarray, outward: np.ndarray, length: int,
+                        per_mm: float) -> np.ndarray:
+    """Locations along a line with a bright, narrow ridge of the shaded lid color."""
+    # Allow for a side fitted to either paper edge. Count only narrow ridges
+    # that are visibly darker than bare lid and retain its color in shadow.
+    near = max(1, int(math.ceil(GAP_MAX_OVERLAP_MM * per_mm)))
+    sides = [max(1, int(round(distance * per_mm))) for distance in GAP_BRIGHT_SIDE_MM]
+    far = near + max(sides)
+    strip = _sample_strip(small, start, along, outward,
+                          int(length), -far, far + 1, cv2.INTER_NEAREST, border_value=0)
+    strip = strip.reshape(2 * far + 1, int(length), -1)
+    middle = slice(far - near, far + near + 1)
+    delta = np.asarray(lid).reshape(1, 1, -1) - strip[middle]
+    darkest = delta.max(axis=2)
+    shaded = ((delta.min(axis=2) >= 0) & (darkest > GAP_LID_TOLERANCE)
+              & (darkest <= 2 * GAP_LID_TOLERANCE) & (np.ptp(delta, axis=2) <= LID_GROUP_LEVELS))
+    gray = _channel_mean(strip)
+    ridge = np.zeros_like(shaded)
+    for offset in sides:
+        before = gray[middle.start - offset:middle.stop - offset]
+        after = gray[middle.start + offset:middle.stop + offset]
+        ridge |= gray[middle] - np.maximum(before, after) >= GAP_SEAM_MIN_LEVELS
+    return (shaded & ridge).any(axis=0)
+
+
+
+def _long_shaded_run(supported: np.ndarray, per_mm: float,
+                     missing: np.ndarray | None = None) -> bool:
+    # A few isolated shadow-colored pixels in a picture cannot explain the
+    # interruption: the old gap search already bridges GAP_BREAK_MM breaks.
+    width = max(1, round(SHADOW_MAX_MM * per_mm))
+    smooth = cv2.blur(supported.astype(np.float32)[None, :], (width, 1)).ravel() >= 0.5
+    if missing is not None:
+        smooth &= missing
+    boundaries = np.flatnonzero(np.diff(np.r_[False, smooth, False]))
+    return bool(len(boundaries) and np.max(boundaries[1::2] - boundaries[::2]) > GAP_BREAK_MM * per_mm)
+
+
+
+def _separated_by_shade(original: list[PhotoBox], recovered: list[PhotoBox],
+                        pixels: np.ndarray, nominal_dpi: float, gaps: _Gaps) -> bool:
+    """Each new piece must face an independently visible shaded separator in its old region."""
+    if gaps.lid is None:
+        return False
+    small = _gap_copy(pixels, nominal_dpi)
+    if gaps.slope is not None:
+        small = small - gaps.slope
+    scale = np.asarray(small.shape[1::-1]) / np.asarray(pixels.shape[1::-1])
+    # A carried gap needs an actual interruption of ordinary narrow lid.
+    # The ridge must explain that interruption, even if a shadow also runs
+    # elsewhere along the two prints' common side. Breaks no longer than
+    # GAP_BREAK_MM were already bridged by the ordinary search.
+    extensions = []
+    for index in gaps.continued:
+        first, last, _, _ = gaps.segments[index]
+        start, end = first * scale, last * scale
+        span = float(np.linalg.norm(end - start))
+        along = (end - start) / span
+        across = np.array([-along[1], along[0]])
+        reach = int(math.ceil(GAP_MAX_OVERLAP_MM * gaps.per_mm))
+        thin = _sample_strip(gaps.thin.astype(np.uint8), start, along, across, int(span),
+                             -reach, reach + 1, cv2.INTER_NEAREST, border_value=0)
+        missing = ~thin.any(axis=0)
+        if not missing.any():
+            return False
+        supported = _shaded_lid_profile(small, gaps.lid, start, along, across, int(span), gaps.per_mm)
+        if (supported[missing].mean() < GAP_SCAN_SHARE
+                or not _long_shaded_run(supported, gaps.per_mm, missing)):
+            return False
+        extensions.append(np.stack((start, end)))
+    kept = {id(photo) for photo in original} & {id(photo) for photo in recovered}
+    new = [photo for photo in recovered if id(photo) not in kept]
+    for region in original:
+        if id(region) in kept:
+            continue
+        inside = _inside_box(region, new)
+        supported = set()
+        for i, first in enumerate(inside):
+            for second in inside[i + 1:]:
+                if _shaded_gap_between(first, second, small, gaps.lid,
+                                       scale, gaps.per_mm, extensions):
+                    supported.update((id(first), id(second)))
+        if len(supported) != len(inside):
+            return False
+    return True
+
+
+def _keeps_visible_paper(original: list[PhotoBox], recovered: list[PhotoBox],
+                         before: _Gaps | None, after: _Gaps, shape) -> bool:
+    """Every substantial patch of paper in an old crop must still be in one crop.
+
+    The bounding box of a joined region may contain a large empty corner.
+    Compare the proposed crop footprints with the visible lid at gap-search
+    resolution. Bare lid and narrow shadows along a paper edge can be left
+    out. An interior patch which neither look measured as lid, or an area
+    of paper counted in two crops, invalidates the new partition.
+    """
+    h, w = after.thin.shape
+    scale = np.array([w / shape[1], h / shape[0]])
+    old = np.zeros((h, w), np.uint8)
+    covered = np.zeros_like(old)
+    overlap = np.zeros_like(old)
+    for p in original:
+        polygon = np.round(p.corners() * scale - 0.5).astype(np.int32)
+        cv2.fillConvexPoly(old, polygon, 1)
+    for p in recovered:
+        # Inset only the mask used to test for overlap, by the width of
+        # the paper edge's shadow. The output crop keeps its four sides.
+        inset = SHADOW_MAX_MM * after.per_mm / scale[0]
+        inner = replace(p, width=max(0.0, p.width - 2 * inset),
+                        height=max(0.0, p.height - 2 * inset))
+        polygon = np.round(inner.corners() * scale - 0.5).astype(np.int32)
+        area = np.zeros_like(old)
+        cv2.fillConvexPoly(area, polygon, 1)
+        if (area & overlap).any():
+            return False
+        overlap |= area
+        polygon = np.round(p.corners() * scale - 0.5).astype(np.int32)
+        cv2.fillConvexPoly(covered, polygon, 1)
+    missing = (old > 0) & (covered == 0) & ~(after.thin | after.broad)
+    if before is not None:
+        missing &= ~(before.thin | before.broad)
+    # Shadows cast outside paper can be as wide as SHADOW_MAX_MM. An
+    # uncovered patch with a larger radius lies inside an omitted print.
+    radius = max(1, int(math.ceil(SHADOW_MAX_MM * after.per_mm)))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+    return not cv2.erode(missing.astype(np.uint8), kernel, borderType=cv2.BORDER_CONSTANT,
+                         borderValue=0).any()
+
+
+def _cut_runs_on(photos: list[PhotoBox], nominal_dpi: float) -> None:
+    """Doubt a photo that the line of an unsure cut crosses from side to side.
+
+    Two photos that were separated along a straight line, and may be one
+    photo (DOUBT_MAY_BE_ONE), face each other along it. When that line
+    carried on runs across another photo next to them in its way (within
+    GAP_MAX_MM), and parts it into two parts of at least
+    JOINED_PART_MIN_INCHES, either the cut is a line in one picture, or the
+    prints along the line touch there too and the other photo holds two of
+    them. Only one of the two can be right, so the other photo gets
+    DOUBT_CUT_RUNS_ON when it has no doubt of its own (other than touching
+    the scan border).
+    """
+    per_mm = nominal_dpi / MM_PER_INCH
+    near = GAP_MAX_MM * per_mm
+    part = JOINED_PART_MIN_INCHES * nominal_dpi
+    unsure = [photo for photo in photos if DOUBT_MAY_BE_ONE in photo.doubts]
+    lines = []
+    for i, first in enumerate(unsure):
+        a = first.corners()
+        for second in unsure[i + 1:]:
+            b = second.corners()
+            for j in range(4):
+                p0, p1 = a[j], a[(j + 1) % 4]
+                way = (p1 - p0) / max(float(np.linalg.norm(p1 - p0)), 1e-9)
+                normal = np.array([-way[1], way[0]])
+                for k in range(4):
+                    q0, q1 = b[k], b[(k + 1) % 4]
+                    other = (q1 - q0) / max(float(np.linalg.norm(q1 - q0)), 1e-9)
+                    if abs(float(way @ other)) < math.cos(math.radians(CUT_EDGE_MAX_DEGREES)):
+                        continue
+                    if abs(float((q0 + q1 - p0 - p1) @ normal)) / 2.0 > near:
+                        continue
+                    # The two edges face each other along a stretch.
+                    s0, s1 = sorted((float((q0 - p0) @ way), float((q1 - p0) @ way)))
+                    span = float(np.linalg.norm(p1 - p0))
+                    if min(s1, span) - max(s0, 0.0) <= 0:
+                        continue
+                    middle = (p0 + p1 + q0 + q1) / 4.0
+                    ends = [float((c - middle) @ way) for c in np.vstack((a, b))]
+                    lines.append((middle, way, min(ends), max(ends)))
+    for photo in photos:
+        if set(photo.doubts) - {DOUBT_TOUCHES_BORDER}:
+            continue
+        c = photo.corners()
+        for middle, way, low, high in lines:
+            normal = np.array([-way[1], way[0]])
+            side = (c - middle) @ normal
+            if min(float(side.max()), float(-side.min())) < part:
+                continue
+            along = (c - middle) @ way
+            if float(along.min()) > high + near or float(along.max()) < low - near:
+                continue
+            if float(along.min()) < high - near and float(along.max()) > low + near:
+                # It lies beside the cut, not in its way.
+                continue
+            photo.doubts.append(DOUBT_CUT_RUNS_ON)
+            break
 
 
 def _picture_left_at_edge(pixels: np.ndarray, photos: list[PhotoBox], lid: np.ndarray,
@@ -10281,8 +11612,8 @@ def _even_gap_across(box: PhotoBox, gaps: _Gaps, nominal_dpi: float) -> bool:
     return False
 
 
-def _two_looks(pixels: np.ndarray, dpi: float | None, nominal_dpi: float
-               ) -> tuple[DetectResult, _Split | None, _Gaps | None]:
+def _two_looks(pixels: np.ndarray, dpi: float | None, nominal_dpi: float, recover: bool = False,
+               pixel_height: float = 1.0) -> tuple[DetectResult, _Split | None, _Gaps | None]:
     """Look at a scan, look again with the regions cut along the gaps, and
     return the better of the two results; see detect_photos.
 
@@ -10291,7 +11622,7 @@ def _two_looks(pixels: np.ndarray, dpi: float | None, nominal_dpi: float
     gaps that were found, or None.
     """
     result, first = _detect(pixels, dpi, nominal_dpi)
-    gaps = _find_gaps(pixels, nominal_dpi, tuple(photo.angle for photo in result.photos))
+    gaps = _find_gaps(pixels, nominal_dpi, tuple(photo.angle for photo in result.photos), recover)
     if gaps is None:
         return result, None, None
     if not gaps.other_lid:
@@ -10340,7 +11671,7 @@ def _two_looks(pixels: np.ndarray, dpi: float | None, nominal_dpi: float
     if not result.background_is_dark:
         # A cut through a photo that the first look took for one photo must
         # rest on the paper edges.
-        _judge_cuts(pixels, result, second, nominal_dpi, dpi, gaps.anchored)
+        _judge_cuts(pixels, result, second, nominal_dpi, dpi, gaps.anchored, pixel_height)
     return ((second, look.split, gaps) if _standing(second) > _standing(result)
             else (result, None, gaps))
 
@@ -10737,7 +12068,8 @@ def _detect(pixels: np.ndarray, dpi: float | None, nominal_dpi: float,
     # All regions are corrected first, so that each print can be checked
     # against the corrected boxes of the others.
     refined_by_label = _refine_regions(pixels, regions, nominal_dpi, label_img, marked,
-                                       gaps.anchored if split is not None else ())
+                                       gaps.anchored if split is not None else (),
+                                       recover=gaps is not None and gaps.recover)
     # The print size check looks for lines up to a few millimeters past a
     # side and needs that much free lid to measure them. It keeps the
     # labels of the rough regions.

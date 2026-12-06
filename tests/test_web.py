@@ -23,7 +23,7 @@ import numpy as np
 import pytest
 
 from photosplit import cli
-from photosplit.detect import WARN_SIZE, WARN_SIZE_SKIPPED, WARN_TILT
+from photosplit.detect import DOUBT_PRINT_ASPECT, WARN_SIZE, WARN_SIZE_SKIPPED, WARN_TILT
 from photosplit.imagefile import read_image, write_image
 from photosplit.model import DetectResult, PhotoBox, ScanImage
 from photosplit.web import server as web
@@ -610,9 +610,10 @@ def test_edited_checks_use_the_size_rules_without_dpi(client, tmp_path):
     entry = client.upload("n.png", scan_bytes(tmp_path, "n.png", dpi=None))
     client.call("POST", f"/api/scans/{entry['id']}/open", {})
     moved = boxes_json(two_boxes())
-    moved[0]["width"] = 610.0
+    moved[0]["width"] = 800.0
     checked = client.call("POST", f"/api/scans/{entry['id']}/check", {"boxes": moved})
     assert checked["boxes"][0]["warnings"] == [WARN_SIZE_SKIPPED]
+    assert checked["boxes"][0]["doubts"] == [DOUBT_PRINT_ASPECT]
     assert "type the resolution" in checked["report_line"]
 
 
@@ -794,6 +795,19 @@ def _tilt(angle, turn=0):
         boxes[0]["angle"] = angle
         boxes[0]["turn"] = turn
     return edit
+
+
+def test_restored_box_gets_aspect_check_and_keeps_earlier_doubts(tmp_path):
+    out = tmp_path / "out"
+    uploads = [("old.png", scan_bytes(tmp_path, "old.png"))]
+    _save_session(out, uploads)
+    path = out / "preview" / "old.boxes.json"
+    fixes = json.loads(path.read_text())
+    fixes["boxes"][0].update(width=800, height=400, doubts=["previous edge doubt"])
+    path.write_text(json.dumps(fixes))
+    _, (scan,) = _save_session(out, uploads)
+    assert scan["restored"]
+    assert scan["boxes"][0]["doubts"] == ["previous edge doubt", DOUBT_PRINT_ASPECT]
 
 
 def test_scan_with_another_name_does_not_take_a_saved_fixes_file(tmp_path):

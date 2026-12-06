@@ -42,6 +42,7 @@ import warnings
 import cv2
 import numpy as np
 
+from .layout import touching_layout
 from .model import MAX_SCAN_INCHES, DetectResult, PhotoBox
 
 # ---------------------------------------------------------------------------
@@ -10658,6 +10659,73 @@ def _output_order(boxes: list[PhotoBox]) -> list[PhotoBox]:
     return ordered
 
 
+def _recover_touching_layout(pixels, dpi, pixel_height, result):
+    """Check the recurring layout when doubtful regions cover most of the scan."""
+    h, w = pixels.shape[:2]
+    if (result.background_is_dark or len(result.photos) >= 5
+            or not any(JOINED_DOUBTS.intersection(p.doubts) for p in result.photos)
+            or sum(p.width * p.height for p in result.photos) < .86 * h * w):
+        return
+    quads = touching_layout(pixels, pixel_height)
+    if quads is None:
+        return
+    boxes = []
+    for quad in quads:
+        rect = cv2.minAreaRect(quad.astype(np.float32))
+        center, width, height, angle = _normalize_rect(cv2.boxPoints(rect))
+        box = PhotoBox(center, width, height, angle)
+        physical = box.side_lengths(1, pixel_height)
+        if dpi is not None and (min(physical) < MIN_SHORT_SIDE_INCHES * dpi
+                                or max(physical) < MIN_LONG_SIDE_INCHES * dpi):
+            return
+        box.touches_border = bool((quad <= 1).any() or (quad >= (w - 1, h - 1)).any())
+        if box.touches_border:
+            box.doubts.append(DOUBT_TOUCHES_BORDER)
+        box.doubts.append(DOUBT_MAY_BE_ONE)
+        _warn_about_size(box, dpi)
+        boxes.append(box)
+    if len(result.photos) > 1:
+        boxes = _match_touching_layout(result.photos, boxes)
+    if boxes:
+        result.photos = _output_order(boxes)
+
+
+def _match_touching_layout(original, candidate):
+    """Each old region must account for a distinct set of whole measured prints."""
+    combined = []
+    assigned = set()
+    for old in original:
+        parts = _inside_box(old, candidate)
+        if not parts or any(id(p) in assigned for p in parts):
+            return None
+        assigned.update(id(p) for p in parts)
+        overlap = [_overlap_area(old.corners(), p.corners()) for p in parts]
+        if (sum(overlap) < .85 * old.width * old.height
+                or any(a < .96 * p.width * p.height for a, p in zip(overlap, parts))):
+            return None
+        if len(parts) == 1 and DOUBT_CUT_CROSSES not in old.doubts:
+            combined.append(old)
+            continue
+        if len(parts) > 1 and not JOINED_DOUBTS.intersection(old.doubts):
+            return None
+        # A crop made by an uncertain cut can extend into the empty shelf.
+        # Keep the original cut warning on its newly measured paper edges.
+        for p in parts:
+            if DOUBT_CUT_CROSSES in old.doubts:
+                p.doubts.append(DOUBT_CUT_CROSSES)
+        combined.extend(parts)
+    return combined if len(assigned) == len(candidate) else None
+
+
+def _warn_about_size(box, dpi):
+    if dpi is None:
+        box.warnings.append(WARN_SIZE_SKIPPED)
+    elif not _size_is_known(box.width, box.height, dpi):
+        box.warnings.append(WARN_SIZE)
+    elif _ratio_is_off(box.width, box.height, dpi):
+        box.warnings.append(WARN_RATIO)
+
+
 @_keeps_scan_results
 def detect_photos(pixels: np.ndarray, dpi: float | None, *, pixel_height: float = 1.0) -> DetectResult:
     """Find every photo in a scan.
@@ -10770,6 +10838,7 @@ def detect_photos(pixels: np.ndarray, dpi: float | None, *, pixel_height: float 
     # and low-resolution checks above, which also inspect its doubts.
     for photo in retained_cut_doubts:
         photo.doubts.append(DOUBT_CUT_CROSSES)
+    _recover_touching_layout(pixels, dpi, pixel_height, result)
     for photo in result.photos:
         if _exceeds_print_aspect(photo, pixel_height):
             photo.doubts.append(DOUBT_PRINT_ASPECT)
@@ -12339,13 +12408,7 @@ def _detect(pixels: np.ndarray, dpi: float | None, nominal_dpi: float,
         if any(sides_wavy):
             box.warnings.append(WARN_WAVY.format(side=", ".join(
                 name for name, flag in zip(SIDE_NAMES, sides_wavy) if flag)))
-        if dpi is None:
-            box.warnings.append(WARN_SIZE_SKIPPED)
-        elif not _size_is_known(box.width, box.height, dpi):
-            # Given with or without a doubt: the design names no exception.
-            box.warnings.append(WARN_SIZE)
-        elif _ratio_is_off(box.width, box.height, dpi):
-            box.warnings.append(WARN_RATIO)
+        _warn_about_size(box, dpi)
         result.photos.append(box)
 
     if dpi is not None and not dark:

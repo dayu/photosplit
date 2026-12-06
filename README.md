@@ -221,6 +221,12 @@ The page warns you first if you have fixes that are not saved.
   prints in one box, and a white paper border can blend into the lid. A pair
   touching edge to edge can look like one print even in a green box.
   Overlapping photos may need manual boxes.
+- When three landscape prints touch beside two portrait prints on a light lid,
+  photosplit can use their recurring arrangement to recover a merged crop. It
+  measures color changes along each proposed edge at two scales and checks
+  the print proportions and the exposed lid below the shorter stack. Recovered
+  crops appear in red for review. The arrangement can be rotated or mirrored.
+  [Algorithm research and measurements](PACKED_LAYOUT_RESEARCH.md)
 - Two prints with a very thin gap between them (about 1 mm or less), whose
   outline together is the size of one print, often come out red when both
   are right. The scan does not show whether they are one photo or two.

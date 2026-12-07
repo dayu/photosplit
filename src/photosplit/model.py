@@ -46,6 +46,13 @@ class ScanImage:
     format: str
     path: Path | None = None
     dpi_y: float | None = None
+    page_count: int = 1
+
+    @property
+    def page_notice(self) -> str | None:
+        if self.page_count > 1:
+            return f"only page 1 of {self.page_count} TIFF pages was processed"
+        return None
 
 
 @dataclass
@@ -72,6 +79,9 @@ class PhotoBox:
     touches_border: bool = False
     warnings: list[str] = field(default_factory=list)
     doubts: list[str] = field(default_factory=list)
+
+    # Set only on candidates made by the default layout across unproven seams.
+    inferred_layout: bool = False
 
     def side_lengths(self, pixel_width: float, pixel_height: float) -> tuple[float, float]:
         """Physical side lengths, including the tilt on a scan with unequal pixel sizes."""

@@ -4,20 +4,24 @@ photosplit is a Python command-line program. It takes a flatbed scan that
 contains several printed photos, finds each photo, straightens it, and saves
 it as its own file.
 
-Status: the program is built. It is tested on simulated scans and on six real
-scans downloaded from public repositories. Scans from the user's own scanner
-have not been tried. The design was agreed on 2026-11-30.
+The original design was agreed on 2026-11-30. The detector has since been
+tested on simulated scans, six public flatbed scans and eight numbered
+packed scans from the user's scanner. The [two-stack recovery](#recovering-two-packed-stacks)
+section describes the automatic layout checks used on the numbered scans.
 
 ## What it does
 
-The input is a scan of several 4x6 or 5x7 inch photos laid on a flatbed
-scanner. The photos sit at small angles. None is upside down.
+The input is a flatbed scan of physical prints. Capture at the scanner’s
+actual resolution, typically 400–600 dpi. The detector accepts mixed sizes
+and uses familiar formats such as 4×6 and 5×7 inches as evidence during
+edge recovery and size checks. Visible lid between sheets supports free
+placement on a light or dark backing. The packed two-stack fit uses light
+lid and searches for measurable paper boundaries.
 
-The output is one image file per photo, cropped to the photo's edge and turned
-so its sides are straight.
-
-The program only crops and straightens. It does not change colors, brightness,
-or sharpness, and it does not remove dust. It never changes the original scan.
+Each output contains one detected sheet with its visible paper border,
+deskewed in the scan’s orientation. The web editor also supports quarter
+turns. Exports preserve the source format, bit depth and applicable color
+profile. The source scan is read-only.
 
 ## How you run it
 
@@ -34,14 +38,12 @@ uv run photosplit scans/ --dpi 300
 | `--dpi N` | Scan resolution in dots per inch, for files that don't record it or record a value that cannot be right. |
 
 Accepted file types are JPEG (`.jpg`, `.jpeg`), PNG (`.png`), and TIFF
-(`.tif`, `.tiff`). There is no graphical window.
+(`.tif`, `.tiff`). The optional local web editor opens with `photosplit-web`.
 
 ## Assumptions about the scans
 
 - The background is the scanner lid, white or light gray. A dark background
-  (lid open, or dark paper behind the photos) also works and is easier,
-  except for prints packed close together (see "Gaps between prints that
-  lie close together").
+  (lid open, or dark paper behind the photos) works for spaced prints.
 - A gap of about 3 mm between prints and around the glass usually exposes
   the paper edges. For packed prints, step 13 also looks for narrower gaps
   and visible seams. The scan can end at or inside a print.
@@ -57,7 +59,8 @@ bottom, then left to right. Photos whose centers are at about the same height
 - JPEG outputs use quality 95.
 - Each output keeps the scan's resolution value and color profile.
 - A 16-bit TIFF scan gives 16-bit TIFF outputs.
-- Running the program again overwrites earlier outputs with the same names.
+- CLI reruns restore fingerprint-matched web reviews and check ownership of
+  previously reviewed outputs. `--redetect` requests a fresh detection.
 
 A preview image for each scan goes in `out/preview/`. It is a small copy of
 the scan with a numbered rectangle drawn around each photo found. The
@@ -202,6 +205,10 @@ the program runs offline and needs no graphics card.
     copy at 150 dots per inch. The section "Gaps between prints that lie
     close together" says how the gaps are found and when a region is cut
     along them.
+14. If the resulting crops still suggest joined prints or a cut across a
+    picture, check whether the whole page has the outline of two packed
+    stacks. The detector can use that outline to locate individual seams
+    even when square corners leave no visible gap. [Recovering two packed stacks](#recovering-two-packed-stacks)
 
 ## Gaps between prints that lie close together
 
@@ -779,7 +786,118 @@ inside the strip. A white fence slat that reaches the paper edge of a print
 runs on past the strip into the picture, and it no longer joins two prints
 that lie 6 mm apart.
 
-### The two real scans behind this
+### Recovering two packed stacks
+
+The built-in layout is part of ordinary detection. For one to five crops
+on light glass, the detector checks the union of the measured outlines
+against the scan area and, where the margins contain exposed glass,
+against the occupied group. A candidate frame requires at least 86%
+coverage. An existing five-crop result is reconsidered when a cut crosses
+a picture. Group coordinates are translated back to the full scan before
+testing border contact, comparing old and new crops, or exporting pixels.
+The dimensions below refer to the frame under examination.
+
+**Overall form.** The detector tries rotated and mirrored views so the
+taller stack can be measured on the left. It checks for a page at least
+320 pixels on its shorter side with a physical long-to-short ratio between
+1.08 and 1.5. It looks for two stacks with measurable top and bottom edges
+and a flat, light patch of exposed lid below the shorter stack. The taller
+stack must end past 95% of the page height. The shorter stack must end past
+81% and more than 2% of the page height above the taller one. Two stacks
+ending flush therefore fail this check.
+
+| Evidence | How it determines the crop |
+| --- | --- |
+| Straight picture boundaries | For three landscapes beside two portraits, search within 6% of the page height around the thirds of the taller stack and the midpoint of the shorter one. Score straight lines by the colour change relative to nearby texture. A line must stand out from parallel lines in at least three of four sections. Fit the column divider between row junctions so a small sideways shift or a narrow gutter can give each print its own edge. Check crop corners at two resolutions and compare the five print sizes. |
+| Rounded paper corners | Follow each column wall and measure how far the exposed lid reaches into it. Two rounded corners leave an opening that widens and then narrows. Pair openings on opposite walls to locate a seam independently of the row spacing or picture content. Two resolutions must agree on the grouping and place the corners within 0.4% of the corresponding page dimension. A measured gutter allows one ambiguous column to stay whole while the other is split. |
+| Similar print sizes and physical edges | Estimate column widths from stack heights and locate the divider against the exposed lid. Look for actual row boundaries near the predicted positions. Each proposed panel must have a long-to-short ratio between 1.15 and 1.8, and the largest corresponding side may be at most 25% longer than the smallest. A matching sideways shift of both walls or rounded-tip evidence on both walls supports a cut. An unsupported boundary can stay inside a crop. Four rounded outer corners and continuous paper through the disputed line can overturn a split based on a picture change. |
+
+**When to infer five prints.** If those measurements produce no candidate,
+the detector can try the common five-print arrangement on a scan with one
+to four crops. A single doubtful page-sized crop qualifies. With multiple
+crops, at least one must carry a crossing-cut or unmeasured-edge warning.
+The detector repeats the size-guided fit and requires the measured row
+positions at two resolutions to agree within 0.9% of page height. It
+rejects a broad pocket of bare glass at the divider. With multiple
+original crops, the replacement must repair a clipped or divided panel.
+If every proposed panel already lies at least 92% inside some original
+crop, the detector keeps the existing grouping. This is how a plausible
+four-sheet result can survive a strong picture boundary at the predicted seam.
+
+**How competing crops are resolved.** When the straight-line fit and a
+complete rounded-corner fit agree within 1.2% of each page dimension, the
+detector keeps the straight-line measurements. A complete, conflicting
+rounded-corner fit takes precedence. Revising an existing five-crop result
+requires evidence of continuous paper through a disputed split, or a warned
+crop that overlaps each of two proposed prints by more than 15% of its own
+area. Proposed crops must account for visible
+paper across the page and meet the minimum physical size when DPI is known.
+The detector preserves reliable individual crops. For doubtful regions the
+replacement must cover at least 85%
+of each old region, and the old regions together must cover at least 96% of
+each replacement. A crop with an unmeasured pale end can first be extended
+when three sides agree with a unique measured panel. Recovered boxes carry
+a review warning. Inferring five prints also adds a scan-level warning
+because a single sheet can contain a straight boundary between two pictures.
+[Layout measurements](src/photosplit/layout.py) · [Crop selection and reconciliation](src/photosplit/detect.py)
+
+The automatic fallback passed all eight numbered originals, all 12 pilot
+cases and all 12 additional layout variants. It raised the stress result
+from 18/24 to 20/24. Two square-corner cases still split one sheet carrying
+two pictures, and two still join two separate sheets. The experimental
+linear endpoint filter, compact CNN, fine-tuned ResNet-50 and Segment
+Anything trials are documented separately. The automatic detector uses
+the image measurements above. [Regression cases and reproduction commands](SCAN_TEST_SAMPLES.md#trying-the-common-layout-after-a-doubtful-crop) · [Model trials](out/seam-model-trial/report.md) · [Remaining errors outlined in red](out/automatic-layout-fallback/remaining-errors.jpg)
+
+### Reusing a reviewed batch layout
+
+The output folder holds one optional reviewed layout. Its slots store center,
+width, height and tilt relative to the occupied group. The record also keeps
+the group span in pixels, pixel aspect ratio and effective DPI when known. Confirmation writes the file atomically. Per-scan correction
+files take precedence for the same source bytes. A different page always
+gets independent detection first.
+
+Registration tries the group envelope and compatible individual prints as
+translation, scale and rotation references. It scores distinct matches by
+center, size and angle. When both DPIs are known, it also checks the implied
+physical scale against the reference. With fewer than two anchors the transformed envelope
+must agree with the observed extent. Unmatched source prints keep their
+measured outlines. An unmatched slot triggers a local search on original
+pixels. A window edge cannot qualify as a newly measured paper edge.
+
+When a crop spans several slots, separate crops must cover the original
+extent and have supporting measurements. Otherwise the intact crop carries
+a doubt. A reviewed tall sheet can also reunite two adjoining panels when
+their common seam was inferred, the fitted edges coincide, and the paper
+measurements allow one sheet. Empty positions, changes of layout and extra
+prints never impose a fixed output count.
+
+### Plan for the remaining home-scanner review work
+
+1. Compare independent and layout-assisted detection on held-out scanner
+   sessions. Keep transforms of a donor together. Record exact page counts,
+   worst missing paper and excess glass in millimeters, intact sheets split,
+   joins, and correct pages flagged for review. Time actual corrections.
+2. Retain both interpretations of disputed seams in the editor. Add
+   magnified endpoints and per-seam split/keep decisions. Store the evidence
+   and review decision separately so a later nudge preserves source evidence.
+3. Extend physical-coordinate fitting to tilted prints with unequal
+   horizontal and vertical DPI. Add page-qualified output, DPI and profile
+   handling for every TIFF page. The current incomplete-page report provides
+   a regression case for that work.
+
+The padding regression extends the four- and five-sheet pilot scans to
+11.7 inches at 400 dpi. All 12 donor/count/gap combinations meet the
+one-to-one 1.5 mm paper tolerance. Procedural tests also cover a padded
+rectangular collage, changed placement, empty positions and extra prints.
+A separate 400/600 dpi check with two, three and four spaced prints, seeds
+43 and 47 and color-photo donors passed all 12 pages at 1 mm with no doubts.
+On the two 600 dpi touching-pair controls, a matching reviewed layout
+flagged the joined crop in both cases. Independent detection accepted
+both joins and the separate white-border control still lost visible paper.
+[Home scanner review](HOME_SCANNER_REVIEW.md) · [Batch tests](tests/test_batch_layout.py) · [Pilot tests](tests/test_packed_pilot.py)
+
+### The two real scans behind the original gap search
 
 Both are 2539 pixels wide and about 3150 high, scanned at about 300 dots
 per inch (the files say 120, which the program does not use). Each holds
@@ -821,7 +939,8 @@ added lid) and run with known and unknown resolution. All 84 copies give
 five photos. 8 of the 16 turned or mirrored copies repeat every box of the
 original within 1 mm; the largest difference is 2.0 mm, on the scan with
 the seam. The other six real scans keep their expected counts. No real
-scan has hand-marked corners yet, so no box is compared with the truth.
+scan had hand-marked corners in that run. The later two-stack evaluation
+compares detected crops with marked sheet outlines.
 
 Fake scans. `--full` has 27,216 scans on a light lid. 24,363 are right,
 and 5,585 of those carry a doubt. 183 are wrong with no doubt: 53 lose part
@@ -1140,6 +1259,14 @@ A scan is doubtful when the result may be wrong. The program still saves its
 best guess.
 
 - No photo was found.
+- A crop's physical long side is at least twice its short side. The final
+  crop gets a review warning even when the DPI is unknown. For an already
+  measured ambiguous strip, this shape can also support keeping two crops
+  if each has a ratio below two, the outlines lie clear of the scan border,
+  and the facing edges are within the paper-shadow allowance.
+- The detector inferred seams from the common three-landscape, two-portrait
+  arrangement. The report flags the scan and the preview marks recovered
+  crops in red. [Fallback criteria](#recovering-two-packed-stacks)
 - A region is not close to a rectangle (it fills less than 90% of its fitted
   rectangle). This usually means two photos touch. For a region no bigger
   than one photo the report names a second cause: a white border that looks
@@ -1268,6 +1395,8 @@ region larger than 1 square inch, such as a note, the line ends with "ignored
 │   ├── model.py      shared data types
 │   ├── imagefile.py  reads and writes images with resolution and color profile
 │   ├── detect.py     finds the photo rectangles in a scan
+│   ├── batch_layout.py  stores and aligns a reviewed arrangement
+│   ├── layout.py     measures the walls, seams and print sizes of two packed stacks
 │   ├── crop.py       straightens and crops one photo
 │   └── preview.py    draws the preview image
 ├── tests/
@@ -1332,14 +1461,14 @@ lids, the scan border, seams and print sizes on a white lid.
 edge, `tests/test_clipped_sides.py` tilted prints that run off the scan,
 `tests/test_lid_strip.py` the strip of bare lid along a scan edge, and
 `tests/test_checker_findings.py` faults that independent checks found.
-The whole suite has about 3,400 tests and takes about 3 minutes with 64
-workers.
+The two-stack regressions cover paper edges, single sheets with two pictures,
+rotated layouts, and automatic recovery from square-corner failures.
+[Two-stack geometry tests](tests/test_touching_layout.py) · [Pilot and fallback tests](tests/test_packed_pilot.py)
 
 `tools/check_packed.py` is a wider check of the same, run by hand. Its
-quick run builds 3,768 fake scans of prints that lie close
-together (eleven layouts, gaps of 0 to 4 mm, tilts, margins, lids, white
-borders, pale skies, real photos, shadows, uneven lids, prints edge to
-edge with rounded corners). `--full` builds about 28,000. It also makes
+quick run builds 168 synthetic packed scans at 300 and 600 dpi. The
+synthetic benchmark excludes scans at 200 dpi or below. With the sample
+photos installed, `--full` builds 10,524 scans. It also makes
 changed copies of the real packed scans in `samples/real/` (turned,
 resized, darker, tinted, blurred). It reports crop accuracy and doubts on
 the simulated scans, and checks counts and orientation consistency on the
@@ -1402,7 +1531,8 @@ is skipped when the folder is absent. Results:
 | cay00_test_scan | 4 | 4 | yes | The narrow gap separates the close pair. |
 
 No real scan on a dark backing and no real scan of 5x7 prints was found.
-The two user-supplied packed scans are described above.
+The two original user-supplied packed scans are part of the later eight-scan
+two-stack evaluation.
 
 `tools/random_clean.py` runs the program on random clean scans, with 4x6,
 5x7 and the other sizes mixed, light and dark backgrounds, 150 and 300 dots
@@ -1417,7 +1547,8 @@ than 0.5 mm off (0.55 mm).
 
 These were not discussed. Each can be changed.
 
-- A TIFF file with several pages: only the first page is read.
+- For multipage TIFF, the first page is processed and the page count is
+  reported as an incomplete result.
 - Grayscale scans are accepted and give grayscale outputs.
 - Scans are processed one at a time, with no parallel processing.
 - Files with other extensions in the input folder are skipped without a

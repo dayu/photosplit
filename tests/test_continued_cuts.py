@@ -318,9 +318,21 @@ def _run(tool, **change):
     {"contact": "last print"},                  # the cut ends at a corner of the outline
     {"contact": "middle print", "margin": 10},  # the cut joins two gap lines
 ])
-def test_inferred_contact_without_visible_lid_keeps_the_flagged_join(tool, change):
+def test_inferred_contact_without_visible_lid_keeps_the_flagged_join(tool, change, monkeypatch):
+    # Isolate the continued-cut decision from the independent full-layout fit.
+    monkeypatch.setattr(detect, "touching_layout", lambda *args: None)
     result = _run(tool, **change)
     assert result["kind"] == "join" and result["flagged"], result
+
+
+@pytest.mark.parametrize("contact, margin, expected", [
+    ("last print", 0, "right"), ("middle print", 10, "join"),
+])
+def test_full_detector_checks_the_packed_outline_before_recovering_contact(tool, contact, margin,
+                                                                           expected):
+    result = _run(tool, contact=contact, margin=margin)
+    assert result["kind"] == expected, result
+    assert result["doubtful" if expected == "right" else "flagged"], result
 
 
 def test_line_in_a_print_that_runs_on_from_the_edge_of_another_stays_whole(tool):

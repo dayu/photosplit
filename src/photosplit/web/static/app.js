@@ -516,6 +516,7 @@ function renderBoxInfo() {
   $("turn-180").disabled = !has;
   $("tilt").disabled = !has;
   $("save").disabled = !cur || app.stopped;
+  $("use-layout").disabled = !cur || cur.draft.boxes.length < 2 || app.busy || app.stopped;
   $("draw-mode").disabled = !cur || app.stopped;
   if (!has) {
     if (document.activeElement !== $("tilt")) $("tilt").value = "";
@@ -1156,7 +1157,25 @@ function resetSaveAll() {
   const b = $("save-all");
   b.textContent = "Save all";
   b.classList.remove("force");
-  b.setAttribute("aria-label", "Save all scans not opened yet");
+  b.setAttribute("aria-label", "Save all clean scans");
+}
+
+async function confirmLayout() {
+  const cur = app.cur;
+  if (!cur || app.busy || app.stopped) return;
+  app.busy = true;
+  try {
+    await waitForDpiUpdates();
+    const res = await api("POST", `/api/scans/${encodeURIComponent(cur.id)}/layout`, {
+      boxes: cur.draft.boxes.map(apiBox),
+    });
+    showMessage(`Saved a layout with ${res.slots} positions for subsequent scans.`);
+  } catch (err) {
+    showMessage(`Could not save the layout: ${err.message}`, true);
+  } finally {
+    app.busy = false;
+    renderBoxInfo();
+  }
 }
 
 async function saveAll() {
@@ -1167,7 +1186,9 @@ async function saveAll() {
   showMessage(force ? "Saving all scans, including doubtful ones..." : "Saving all scans...");
   try {
     await waitForDpiUpdates();
-    const res = await api("POST", "/api/save-all", { force });
+    const edited = app.scans.filter(scanUnsaved).map((s) => s.id);
+    if (app.cur && dpiBoxDiffers(app.cur.draft)) edited.push(app.cur.id);
+    const res = await api("POST", "/api/save-all", { force, edited });
     const box = $("save-all-result");
     box.textContent = "";
     const saved = res.saved || [];
@@ -1195,8 +1216,8 @@ async function saveAll() {
         typeof x === "string" ? x : `${x.name || ""}${x.name ? ": " : ""}${x.error || JSON.stringify(x)}`
       )), "doubts"));
     }
-    if (anyDirty()) {
-      box.append(el("p", { class: "small" }, "Save all does not save scans you opened. Use Save for those."));
+    if (res.skipped_edited && res.skipped_edited.length) {
+      box.append(listBlock("Edited scans — use Save after checking the changes:", res.skipped_edited));
     }
     box.append(el("button", { type: "button", id: "close-save-all", onclick: () => { box.hidden = true; } }, "Close"));
     box.hidden = false;
@@ -1308,6 +1329,7 @@ function setup() {
   });
   $("dpi").addEventListener("change", onDpiChange);
   $("save").addEventListener("click", saveCurrent);
+  $("use-layout").addEventListener("click", confirmLayout);
   $("save-all").addEventListener("click", saveAll);
   $("quit").addEventListener("click", quit);
   document.addEventListener("keydown", onKeyDown);

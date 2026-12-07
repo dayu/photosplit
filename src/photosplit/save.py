@@ -7,7 +7,7 @@ write_scan_outputs, so the files come out the same way from either.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -82,7 +82,10 @@ def write_scan_outputs(
             continue
         turn = turns[number - 1] if turns else 0
         try:
-            write_image(target, photo_pixels(scan.pixels, box, dpi, turn), scan)
+            metadata = scan
+            if turn in (90, 270) and scan.dpi_y is not None:
+                metadata = replace(scan, dpi=scan.dpi_y, dpi_y=scan.dpi)
+            write_image(target, photo_pixels(scan.pixels, box, dpi, turn), metadata)
         except (OSError, ValueError) as exc:
             saved.errors.append(f"cannot write {target}: {exc}")
         else:

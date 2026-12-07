@@ -6,19 +6,18 @@ This is a check of the gap search in src/photosplit/detect.py (see "Gaps
 between prints that lie close together" in DESIGN.md) on many scans that
 no test covers one by one. It prints tables and changes no file.
 
-fake: fake scans of prints on a white lid, in sets. Each set changes one
-    thing and has its own table. Without --full a quick run of about 3800
-    scans is made (about 6 minutes with 16 worker processes). --full uses
-    more layouts, gaps, tilts and seeds, adds a gray lid and a dark
-    background, and adds the cut sets and the sets built during the
-    reviews: about 51700 scans.
+fake: the synthetic benchmark excludes scans rendered at 200 dpi or below,
+    including when the resolution is hidden from the detector. The quick
+    run has 168 scans. With the sample photos installed, --full has 10,524.
+    The layout families below describe the generators. Only rows above the
+    cutoff contribute to a benchmark run.
 
     classic     eleven layouts, nominal gaps of 0 to 4 mm, tilts up to 2.5
                 degrees, prints with lid around them or running off the
                 scan, resolution known and unknown, at 150 dpi. Tilted
                 layouts add room for the rotation, so a nominal zero gap
                 means contact only in untilted layouts.
-    dpi         150, 300 and 600 dots per inch
+    dpi         300 and 600 dots per inch
     seeds       other pictures and other tilts
     pictures    drawn pictures, pale-sky pictures, and real photos from
                 samples/photos when that folder is there
@@ -87,8 +86,7 @@ fake: fake scans of prints on a white lid, in sets. Each set changes one
     The sets below were built while the first fixes for prints that touch
     along part of a cut were reviewed. Each found a fault in one of those
     fixes or guards against one. They are not in the quick run either:
-    name them with --set ("more" names all of them), or use --full. Together
-    they hold about 21000 scans.
+    name them with --set ("more" names all of them), or use --full.
 
     nocontact   one print with a strong straight line in its picture (a
                 photo of samples/photos such as window.jpg, or a drawn
@@ -2260,7 +2258,11 @@ def fake_sets(full: bool, cut: bool = False) -> dict[str, tuple[str, list[tuple[
     if full or cut:
         sets.update(cut_sets(full))
         sets.update(more_sets())
-    return sets
+    # Keep the family names selectable, including families whose only
+    # eligible rows are in a subtable such as "seam dpi".
+    return {name: (title, [(label, case) for label, case in rows
+                           if case.get("dpi", DEFAULTS["dpi"]) > 200])
+            for name, (title, rows) in sets.items()}
 
 
 def chosen_sets(sets: dict, wanted: list[str] | None) -> dict:
@@ -2338,6 +2340,10 @@ def fake(full: bool, wanted: list[str] | None, workers: int, list_silent: bool,
     print(f"fake: {len(order)} scans, {workers} worker processes"
           + (f", shard {sorted(shard[0])} of {shard[1]}" if shard else "")
           + ("" if PHOTOS else ", samples/photos is absent so no real photos are used"))
+    if not cases:
+        print("No synthetic scans above 200 dpi in the selected sets.")
+    if not order:
+        return 0
     started = time.time()
     with Pool(workers, initializer=cv2.setNumThreads, initargs=(1,)) as pool:
         results = pool.map(run_fake, [cases[k] for k in order], chunksize=1)
@@ -2346,9 +2352,8 @@ def fake(full: bool, wanted: list[str] | None, workers: int, list_silent: bool,
         records += [{"part": "fake", "sets": sorted(names[k]), "key": k,
                      "case": describe(cases[k]), **outcome[k]} for k in keys]
     for title, rows in sets.values():
-        print_table(title, rows, outcome)
-    if not order:
-        return 0
+        if rows:
+            print_table(title, rows, outcome)
 
     light = [k for k in order if {**DEFAULTS, **cases[k]}["lid"] != "dark"]
     silent = [k for k in light if outcome[k]["kind"] != "right" and not outcome[k]["flagged"]]

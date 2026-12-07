@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
+from photosplit.batch_layout import BatchLayout, LAYOUT_FILE
 from photosplit.imagefile import (
     FORMAT_EXTENSIONS,
     SUPPORTED_EXTENSIONS,
@@ -39,7 +40,8 @@ PREVIEW_FOLDER_NAME = "preview"
 NEAR_EQUAL_DPI = 0.01
 
 
-def detect_photos(pixels: np.ndarray, dpi: float | None, *, pixel_height: float = 1.0) -> DetectResult:
+def detect_photos(pixels: np.ndarray, dpi: float | None, *, pixel_height: float = 1.0,
+                  layout: BatchLayout | None = None) -> DetectResult:
     """Find the photos in a scan.
 
     The detect module is loaded on first use, so the other commands (such as
@@ -47,7 +49,7 @@ def detect_photos(pixels: np.ndarray, dpi: float | None, *, pixel_height: float 
     """
     from photosplit.detect import detect_photos as real_detect
 
-    return real_detect(pixels, dpi, pixel_height=pixel_height)
+    return real_detect(pixels, dpi, pixel_height=pixel_height, layout=layout)
 
 
 def scan_length_inches(
@@ -71,6 +73,13 @@ def recorded_dpi_is_usable(
     the answer is True.
     """
     return dpi is None or scan_length_inches(pixels, dpi, dpi_y) <= MAX_SCAN_INCHES
+
+
+def override_note(recorded, recorded_y, effective):
+    tag = f"{recorded:g}" if recorded else "no"
+    if recorded_y:
+        tag += f" x {recorded_y:g}"
+    return f"file records {tag} dpi, using {effective:g} dpi for detection and export"
 
 
 def _positive_number(text: str) -> float:
@@ -130,6 +139,12 @@ def _build_parser() -> argparse.ArgumentParser:
             "or record a value that cannot be right"
         ),
     )
+    parser.add_argument("--override-dpi", type=_positive_number, metavar="N",
+                        help="use this scanner resolution for detection and export even if the file records one")
+    parser.add_argument("--layout", type=Path, metavar="FILE",
+                        help="reviewed batch-layout.json to examine alongside the built-in layout")
+    parser.add_argument("--redetect", action="store_true",
+                        help="find crops again for an already reviewed scan and replace its saved boxes")
     parser.add_argument(
         "--version",
         action="version",
@@ -375,6 +390,8 @@ def _process_scan(
     cli_dpi: float | None,
     all_scans: list[Path],
     older_names: list[str] | None = None,
+    layout: BatchLayout | None = None,
+    override_dpi: float | None = None,
 ) -> int:
     """Split one scan. Returns the exit code for this scan.
 
@@ -389,6 +406,12 @@ def _process_scan(
         return EXIT_ERROR
 
     notes = []
+    if override_dpi is not None:
+        if not recorded_dpi_is_usable(scan.pixels, override_dpi):
+            _error(f"--override-dpi {override_dpi:g} would make {scan_path.name} longer than {MAX_SCAN_INCHES:g} inches")
+            return EXIT_ERROR
+        notes.append(override_note(scan.dpi, scan.dpi_y, override_dpi))
+        scan = replace(scan, dpi=override_dpi, dpi_y=None)
     recorded = scan.dpi
     skip_reason = None
     skip_hint: str | None = "use --dpi"
@@ -450,10 +473,14 @@ def _process_scan(
             skip_hint = "give the real resolution with --dpi"
     report_dpi = recorded if report_dpi_y is not None else dpi
 
-    if report_dpi_y is None:
-        result = detect_photos(scan.pixels, dpi)
-    else:
-        result = detect_photos(scan.pixels, dpi, pixel_height=recorded / report_dpi_y)
+    options = {}
+    if layout is not None:
+        options["layout"] = layout
+    if report_dpi_y is not None:
+        options["pixel_height"] = recorded / report_dpi_y
+    result = detect_photos(scan.pixels, dpi, **options)
+    if scan.page_notice:
+        result.doubts.append(scan.page_notice)
     code = EXIT_DOUBTFUL if result.doubtful else EXIT_OK
 
     start, extension = output_name
@@ -549,6 +576,17 @@ def main(argv: list[str] | None = None) -> int:
         _error(f"cannot create the output folder {out_dir}: {exc}")
         return EXIT_ERROR
 
+    layout_path = args.layout or preview_dir / LAYOUT_FILE
+    try:
+        layout = BatchLayout.read(layout_path) if args.layout or layout_path.exists() else None
+    except (ValueError, OSError) as exc:
+        if args.layout:
+            _error(str(exc))
+            return EXIT_ERROR
+        print(f"photosplit: cannot read the saved batch layout ({exc}), using the built-in layout",
+              file=sys.stderr)
+        layout = None
+
     preview_names = _preview_names(scans)
     output_names = _output_names(scans)
     # The output folder is listed once, before any scan writes to it. Each
@@ -556,18 +594,40 @@ def main(argv: list[str] | None = None) -> int:
     # never share a name start and extension, so one scan's new files are
     # never another scan's leftovers.
     older_names = _file_names(out_dir)
+    from photosplit.web import server as review
+    fixes = review.fixes_in(preview_dir)
     exit_code = EXIT_OK
     for scan_path in scans:
         try:
-            code = _process_scan(
-                scan_path,
-                out_dir,
-                output_names[scan_path],
-                preview_dir / preview_names[scan_path],
-                args.dpi,
-                scans,
-                older_names,
-            )
+            relevant = [item for item in fixes if item.scan == scan_path.name
+                        or item.preview_name.casefold() == preview_names[scan_path].casefold()
+                        or item.output_name == output_names[scan_path]]
+            if relevant:
+                if not any(item.scan == scan_path.name and item.names_ok for item in relevant):
+                    raise review.ApiError(409, f"the output names for {scan_path.name} are "
+                                                "reserved by another review; choose another output folder")
+                app = review.App(out_dir, args.dpi, override_dpi=args.override_dpi)
+                try:
+                    app.input_paths = scans
+                    app.layout_path = layout_path
+                    code = app.export_reviewed(scan_path, args.redetect)
+                finally:
+                    app.close()
+            else:
+                code = _process_scan(
+                    scan_path,
+                    out_dir,
+                    output_names[scan_path],
+                    preview_dir / preview_names[scan_path],
+                    args.dpi,
+                    scans,
+                    older_names,
+                    layout,
+                    args.override_dpi,
+                )
+        except review.ApiError as exc:
+            _error(exc.message)
+            code = EXIT_ERROR
         except Exception as exc:  # noqa: BLE001
             # A fault in the program itself. It is reported for this scan
             # and the scans that follow are still processed.

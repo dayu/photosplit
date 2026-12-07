@@ -54,7 +54,7 @@ photosplit --version
 ```
 photosplit scan01.jpg               # one scan, results go to ./out/
 photosplit scans/ -o results/       # every scan in a folder
-photosplit scans/ --dpi 300         # set the resolution yourself
+photosplit scans/ --dpi 600         # set the resolution yourself
 ```
 
 | Argument | Meaning |
@@ -62,16 +62,45 @@ photosplit scans/ --dpi 300         # set the resolution yourself
 | `INPUT` | One scan file, or a folder of scans. Subfolders are not searched. |
 | `-o DIR` | Output folder. Default: a folder named `out/` next to the scans. |
 | `--dpi N` | Scan resolution in dots per inch. Use it when the file records none, or records a value that cannot be right. |
+| `--override-dpi N` | Use the actual scanner resolution for detection and export, including files with a plausible but incorrect DPI tag. Also available in `photosplit-web`. |
+| `--layout FILE` | Read a reviewed batch layout from this file. By default the CLI looks in the output folder’s `preview/batch-layout.json`. |
+| `--redetect` | Run detection again and replace a saved review and its owned crops. Hand-edited output files still receive collision protection. |
 | `--debug` | When the program fails on a scan, print the full Python error. |
 | `--version` | Print the version and stop. |
 
 Accepted files are JPEG (`.jpg`, `.jpeg`), PNG (`.png`) and TIFF (`.tif`,
 `.tiff`). Other files in the folder are skipped.
 
+### Automatic layouts
+
+Run `photosplit scans/ -o results/` for an unattended batch. Each scan gets
+ordinary detection. On light glass, photosplit also examines a built-in
+arrangement of three landscape prints beside two portraits when the
+outlines fit two stepped stacks. The group can sit inside a larger scan.
+Visible paper edges can support a different count, including a tall sheet
+with two pictures printed on it.
+
+For repeated placements of your own, open `photosplit-web -o results/`,
+check one scan’s boxes, and click **Use this layout for this batch**. The
+editor stores the positions, sizes and tilts in
+`results/preview/batch-layout.json`. Later detections in either interface
+use it automatically with the same output folder. **Save** separately
+exports the current scan. Ordinary edits and saves apply only to that scan.
+
+The detector aligns the reviewed positions to measured prints, checks
+unmatched positions for paper and keeps extra prints. When a crop could be
+two touching prints and the seam has too little evidence, the CLI exports
+the intact crop and flags it in the report. To reuse a layout with a new
+output folder, pass `--layout results/preview/batch-layout.json`. A fresh
+output folder uses the built-in layout by default.
+
 ### How to scan
 
+- Scan above 300 dpi, for example at 600 dpi. Scans captured at 300 dpi
+  or below are outside the target scenario. Use the actual scanner setting
+  when the file records the wrong resolution.
 - Close the lid. A white or light gray lid is what the program is tuned for.
-  A dark background also works.
+  For a dark background, leave visible space around each print.
 - Leave a gap of about 3 mm or more between photos, and between each photo
   and the edge of the glass when possible. On a white or light gray lid,
   the program also looks for narrow gaps and visible seams between prints.
@@ -92,7 +121,8 @@ out/
 Photos are numbered top to bottom, then left to right. Each one is saved in
 the same format as the scan and keeps its resolution and color profile. A
 16-bit TIFF gives 16-bit TIFF photos. JPEG photos are saved at quality 95.
-Running again overwrites files with the same names.
+A CLI rerun writes the crops again. For scans saved from the web editor it
+restores the reviewed boxes and turns and checks ownership before writing.
 
 Each photo is straightened. The program measures how far the photo is tilted
 on the glass (up to 45 degrees either way) and turns it back by that angle,
@@ -178,7 +208,7 @@ as in the preview. On the page you can:
 While you work, the page shows each photo's size in inches and the 4x6 and
 5x7 checks, and a small picture of the straightened photo.
 
-Nothing is written until you click Save. Save writes the same files as the
+Save writes the same files as the
 `photosplit` command: the photos at the top of the output folder and the
 preview in `preview/`. It also writes your boxes and their warnings to
 `preview/<scan>.boxes.json`, together with a fingerprint of the scan file
@@ -195,10 +225,10 @@ nothing is saved and the page names that file. Move the file away or
 start `photosplit-web` with another output folder. Save also never writes
 over a file that is one of the scans on the page.
 
-Save all saves every scan you have not opened. It uses the boxes saved
-earlier in a `.boxes.json` file when there is one for that scan, and
-otherwise the boxes the program found. Doubtful scans are skipped and
-listed; click Save all again to save those too.
+Save all includes clean scans you have opened. It restores saved boxes
+when available. The summary lists doubtful scans and scans with unsaved
+edits. A second click can include doubtful scans. Use Save on an edited
+scan to export its changes.
 
 When you drop the same scan again later (same file name, same content),
 the page uses the boxes from its `.boxes.json` file instead of finding the
@@ -207,9 +237,9 @@ another name never takes the file names of a saved scan. If a file with the
 same name has different content, the old boxes are not used, the page says
 so, and Save replaces the old photos and boxes of that name.
 
-The `photosplit` command does not read `.boxes.json` files. Running it on
-the same scans overwrites the photos you saved from the page with its own
-results.
+The CLI restores a matching web review on a rerun. Use `--redetect` to
+replace that review with a fresh detection. Both paths check the saved
+photo fingerprints before replacing reviewed outputs.
 
 Quit stops the program, as does Ctrl+C or closing the terminal. A save that
 is running is finished first; Save all stops after the scan it is saving.
@@ -221,12 +251,21 @@ The page warns you first if you have fixes that are not saved.
   prints in one box, and a white paper border can blend into the lid. A pair
   touching edge to edge can look like one print even in a green box.
   Overlapping photos may need manual boxes.
-- When three landscape prints touch beside two portrait prints on a light lid,
-  photosplit can use their recurring arrangement to recover a merged crop. It
-  measures color changes along each proposed edge at two scales and checks
-  the print proportions and the exposed lid below the shorter stack. Recovered
-  crops appear in red for review. The arrangement can be rotated or mirrored.
-  [Algorithm research and measurements](PACKED_LAYOUT_RESEARCH.md)
+- When two tightly packed columns leave exposed lid below the shorter column,
+  photosplit can trace the gutter and look for paired rounded corners at both
+  ends of a row. This can separate prints with similar pictures and keep two
+  pictures printed on one sheet together. For three similarly sized landscape
+  prints beside two portraits, it uses the overall stack heights to predict
+  the divider and search near the thirds and halfway point for actual seams.
+  Rounded tips or a sideways shift in both paper edges support a cut. A strong
+  picture transition can still be flagged for review inside one crop.
+  If one doubtful crop covers nearly the whole group, or a doubtful cut clips
+  a panel, photosplit also tries the common five-print arrangement. The seams
+  must line up at two image resolutions and the measured print dimensions must
+  agree. The preview flags this inference because a sheet with two pictures
+  can have the same straight boundary.
+  Recovered crops appear in red for review. The layout can be rotated or mirrored.
+  [Layout comparison and remaining errors](SCAN_TEST_SAMPLES.md#trying-the-common-layout-after-a-doubtful-crop)
 - Two prints with a very thin gap between them (about 1 mm or less), whose
   outline together is the size of one print, often come out red when both
   are right. The scan does not show whether they are one photo or two.
@@ -234,7 +273,8 @@ The page warns you first if you have fixes that are not saved.
   pale skies on prints that run off the glass. Part of the border or the
   sky can be cut off without a red box.
 - Photos are not turned upright. A sideways photo stays sideways.
-- Only the first page of a multi-page TIFF is read.
+- A multipage TIFF produces crops from page one. The report gives the page
+  count and the CLI returns exit code 1 for incomplete processing.
 - Testing covers simulated scans, six public scans, and two tightly packed
   white-lid scans. `DESIGN.md` describes the detection rules, measured
   accuracy, and known failure cases.
@@ -260,10 +300,13 @@ uv run python tools/check_samples.py --out out
 ```
 
 `tools/random_clean.py` runs the program on random generated scans and
-counts photos it got wrong. `tools/check_packed.py` builds fake scans of
-prints that lie close together and checks every box against the truth
-(`fake`, about 3,800 scans; `fake --full`, about 28,000), and checks
-changed copies of the real packed scans (`real`). `tools/check_gap_grid.py`
+counts photos it got wrong. `tools/check_packed.py` compares crops with
+known print boundaries on synthetic scans (`fake`) and checks variations
+of real packed scans (`real`). The synthetic
+benchmark excludes scans at 200 dpi or below. Its quick run (`fake`) has
+168 cases. With the sample photos installed, `fake --full` has 9,736 cases
+at 300 dpi and 788 at 600 dpi. The 300 dpi cases provide comparison data
+below the target capture resolution. `tools/check_gap_grid.py`
 runs the program and the gap-grid prototype in `tools/gap_grid_prototype.py`
 on the same fake and real scans with the same pass rule.
 

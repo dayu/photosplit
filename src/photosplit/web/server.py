@@ -38,6 +38,7 @@ import cv2
 import numpy as np
 
 from photosplit import cli
+from photosplit.batch_layout import BatchLayout, LAYOUT_FILE
 from photosplit.imagefile import SUPPORTED_EXTENSIONS, ImageReadError, file_format, read_image
 from photosplit.model import DetectResult, PhotoBox, ScanImage
 from photosplit.preview import _to_uint8_rgb
@@ -71,7 +72,7 @@ STATIC_TYPES = {
 }
 _STATIC_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 _SCAN_PATH = re.compile(
-    r"/api/scans/(s[0-9]+)(?:/(open|view\.jpg|dpi|check|crop-preview|save))?")
+    r"/api/scans/(s[0-9]+)(?:/(open|view\.jpg|dpi|check|crop-preview|layout|save))?")
 
 
 class ApiError(Exception):
@@ -83,10 +84,11 @@ class ApiError(Exception):
         self.message = message
 
 
-def _detect(pixels: np.ndarray, dpi: float | None, *, pixel_height: float = 1.0) -> DetectResult:
+def _detect(pixels: np.ndarray, dpi: float | None, *, pixel_height: float = 1.0,
+            layout: BatchLayout | None = None) -> DetectResult:
     from photosplit.detect import detect_photos
 
-    return detect_photos(pixels, dpi, pixel_height=pixel_height)
+    return detect_photos(pixels, dpi, pixel_height=pixel_height, layout=layout)
 
 
 # ---------------------------------------------------------------------------
@@ -195,6 +197,8 @@ class Scan:
     dpi_note: str | None
     # The resolution detection and the size checks use, or None.
     dpi: float | None
+    override_dpi: float | None = None
+    page_notice: str | None = None
     lock: threading.RLock = field(default_factory=threading.RLock)
     opened: bool = False
     saved: bool = False
@@ -258,6 +262,8 @@ class Scan:
     @property
     def size_dpi(self) -> tuple[float | None, float | None]:
         """The resolution sizes in inches are worked out with, across and down."""
+        if self.override_dpi is not None:
+            return self.override_dpi, None
         if self.recorded_y is not None and self.recorded_usable:
             return self.recorded, self.recorded_y
         return self.dpi, None
@@ -288,6 +294,19 @@ def _check_box(scan: Scan, box: Box) -> tuple[list[str], list[str]]:
     elif detect._ratio_is_off(box.width, box.height, scan.dpi):
         warnings.append(detect.WARN_RATIO)
     corners = photo.corners()
+    # Associate a clipped source edge with its sheet even when the user
+    # moves or resizes the other three sides.
+    reach = max(2., (dpi_x or 0) / 25.4 * .5)
+    extent = np.array([scan.width, scan.height])
+    near = np.r_[corners.min(0), extent - corners.max(0)] <= reach
+    for found in scan.detected or []:
+        if detect.DOUBT_TOUCHES_BORDER in found.doubts:
+            original = found.corners()
+            clipped = np.r_[original.min(0), extent - original.max(0)] <= reach
+            if (np.any(near & clipped) and detect._overlap_area(original, corners)
+                    > .7 * max(found.width * found.height, box.width * box.height)):
+                doubts.append(detect.DOUBT_TOUCHES_BORDER)
+                break
     if (corners[:, 0].min() < -1.0 or corners[:, 1].min() < -1.0
             or corners[:, 0].max() > scan.width + 1.0 or corners[:, 1].max() > scan.height + 1.0):
         doubts.append(DOUBT_PAST_EDGE)
@@ -312,6 +331,8 @@ def _result(scan: Scan, boxes: list[Box]) -> DetectResult:
         photo.warnings, photo.doubts = _check_box(scan, box)
         photos.append(photo)
     doubts = [d for d in scan.detected_doubts if d != DOUBT_NO_PHOTO]
+    if scan.page_notice and scan.page_notice not in doubts:
+        doubts.append(scan.page_notice)
     if not boxes:
         doubts.append(DOUBT_NO_PHOTO)
     return DetectResult(photos=photos, doubts=doubts, size_check_skipped=scan.dpi is None,
@@ -324,7 +345,9 @@ def _report_line(scan: Scan, result: DetectResult) -> str:
     skip_reason = None
     skip_hint: str | None = DPI_HINT
     report_dpi, report_dpi_y = scan.dpi, None
-    if scan.recorded_y is not None and scan.recorded_usable:
+    if scan.override_dpi is not None:
+        notes.append(cli.override_note(scan.recorded, scan.recorded_y, scan.override_dpi))
+    elif scan.recorded_y is not None and scan.recorded_usable:
         skip_reason, skip_hint = scan.dpi_note, None
         report_dpi, report_dpi_y = scan.recorded, scan.recorded_y
     elif scan.needs_dpi and scan.recorded is not None:
@@ -462,6 +485,22 @@ def _note_list(value) -> list[str] | None:
 # ---------------------------------------------------------------------------
 
 
+def fixes_in(preview_dir: Path) -> list[FixesFile]:
+    """The fixes files in the preview folder, from earlier saves."""
+    try:
+        paths = sorted(p for p in preview_dir.iterdir()
+                       if p.name.endswith(FIXES_SUFFIX) and p.is_file())
+    except OSError:
+        return []
+    found = []
+    for path in paths:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        found.append(FixesFile(path, data if isinstance(data, dict) else None))
+    return found
+
 class App:
     """Everything the server knows, and the work behind each request.
 
@@ -471,9 +510,13 @@ class App:
     """
 
     def __init__(self, out_dir: Path, default_dpi: float | None = None,
-                 detect: Callable[[np.ndarray, float | None], DetectResult] | None = None):
+                 detect: Callable[[np.ndarray, float | None], DetectResult] | None = None,
+                 *, override_dpi: float | None = None):
         self.out_dir = Path(out_dir)
+        self.override_dpi = override_dpi
         self.default_dpi = default_dpi
+        self.layout_path = self.preview_dir / LAYOUT_FILE
+        self.input_paths: list[Path] = []
         self.detect = detect
         self._temp = tempfile.TemporaryDirectory(prefix="photosplit-web-",
                                                  ignore_cleanup_errors=True)
@@ -627,7 +670,7 @@ class App:
                                     f"{exc}") from exc
             settings = self._dpi_settings(image)
             fingerprint = digest.hexdigest()
-            on_disk = self._fixes_on_disk()
+            on_disk = fixes_in(self.preview_dir)
 
             with self._lock:
                 start, extension, preview_name, own = self._names(name, fmt, fingerprint,
@@ -635,7 +678,7 @@ class App:
                 scan = Scan(id=scan_id, name=name, path=path, folder=folder,
                             fingerprint=fingerprint, size=length, format=fmt, start=start,
                             extension=extension, preview_name=preview_name, width=width,
-                            height=height, view_width=view_w, view_height=view_h, **settings)
+                            height=height, view_width=view_w, view_height=view_h, page_notice=image.page_notice, **settings)
                 if own is not None:
                     scan.own_fixes, scan.own_fixes_name = own.data, own.path.name
                 self._scans[scan_id] = scan
@@ -644,22 +687,6 @@ class App:
             raise
         self._remember(scan_id, image)
         return self.entry(scan)
-
-    def _fixes_on_disk(self) -> list[FixesFile]:
-        """The fixes files in the preview folder, from earlier saves."""
-        try:
-            paths = sorted(p for p in self.preview_dir.iterdir()
-                           if p.name.endswith(FIXES_SUFFIX) and p.is_file())
-        except OSError:
-            return []
-        found = []
-        for path in paths:
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                data = None
-            found.append(FixesFile(path, data if isinstance(data, dict) else None))
-        return found
 
     def _names(self, name: str, fmt: str, fingerprint: str, on_disk: list[FixesFile]
                ) -> tuple[str, str, str, FixesFile | None]:
@@ -750,7 +777,13 @@ class App:
                 length = cli.scan_length_inches(pixels, self.default_dpi)
                 note += (f"; --dpi {self.default_dpi:g} would make the scan {length:.0f} "
                          "inches long, so it is not used either")
+        if self.override_dpi is not None:
+            if not cli.recorded_dpi_is_usable(pixels, self.override_dpi):
+                raise ApiError(400, f"--override-dpi would make the scan longer than {cli.MAX_SCAN_INCHES:g} inches")
+            dpi, needs = self.override_dpi, False
+            note = cli.override_note(recorded, recorded_y, dpi)
         return dict(recorded=recorded, recorded_y=recorded_y, recorded_usable=usable,
+                    override_dpi=self.override_dpi,
                     needs_dpi=needs, dpi_note=note, dpi=dpi)
 
     # ---- opening and fixing ----
@@ -781,7 +814,16 @@ class App:
         image = self._image(scan)
         dpi_x, dpi_y = scan.size_dpi
         if self.detect is None:
-            result = _detect(image.pixels, scan.dpi, pixel_height=dpi_x / dpi_y if dpi_y else 1.0)
+            path = self.layout_path
+            try:
+                layout = BatchLayout.read(path)
+            except FileNotFoundError:
+                layout = None
+            except (ValueError, OSError) as exc:
+                layout = None
+                scan.notice = f"The saved batch layout could not be read ({exc}). Using the built-in layout."
+            result = _detect(image.pixels, scan.dpi, pixel_height=dpi_x / dpi_y if dpi_y else 1.0,
+                             layout=layout)
         else:
             result = self.detect(image.pixels, scan.dpi)
         scan.detected = [replace(p, warnings=list(p.warnings), doubts=list(p.doubts))
@@ -833,7 +875,11 @@ class App:
                 raise ApiError(400, "it names photo files that this program does not write")
             boxes = parse_boxes(data.get("boxes"), scan.width, scan.height)
             dpi = data.get("dpi")
-            if scan.needs_dpi and dpi is not None:
+            if self.override_dpi is None and data.get("override_dpi") is not None:
+                scan.override_dpi = scan.dpi = self._valid_dpi(scan, data["override_dpi"])
+                scan.needs_dpi = False
+                scan.dpi_note = cli.override_note(scan.recorded, scan.recorded_y, scan.dpi)
+            elif scan.needs_dpi and dpi is not None:
                 scan.dpi = self._valid_dpi(scan, dpi)
         except ApiError as exc:
             scan.notice = (f"The fixes file {shown} could not be used ({exc.message}), "
@@ -918,6 +964,22 @@ class App:
             scan.opened = True
             return self.details(scan)
 
+    def confirm_layout(self, scan_id: str, body: dict) -> dict:
+        scan = self.scan(scan_id)
+        with self._saving_guard(), scan.lock:
+            boxes = parse_boxes(body.get("boxes"), scan.width, scan.height)
+            dpi_x, dpi_y = scan.size_dpi
+            try:
+                layout = BatchLayout.from_photos([box.photo_box() for box in boxes],
+                                                 dpi_x / dpi_y if dpi_y else 1., scan.dpi)
+                self.preview_dir.mkdir(parents=True, exist_ok=True)
+                _write_text_atomic(self.preview_dir / LAYOUT_FILE, layout.to_json())
+            except ValueError as exc:
+                raise ApiError(400, str(exc)) from exc
+            except OSError as exc:
+                raise ApiError(500, f"cannot save the layout: {exc}") from exc
+            return {"slots": len(boxes)}
+
     def crop_preview(self, scan_id: str, body: dict) -> bytes:
         scan = self.scan(scan_id)
         box = parse_box(body.get("box"), scan.width, scan.height)
@@ -964,6 +1026,20 @@ class App:
             scan.opened = True
             return self._write(scan)
 
+    def export_reviewed(self, source: Path, redetect: bool) -> int:
+        """Restore a local scan and export with the same ownership checks as Save."""
+        with source.open("rb") as stream:
+            entry = self.add_scan(source.name, stream, source.stat().st_size)
+        scan = self.scan(entry["id"])
+        if not self._restore(scan) and not redetect:
+            raise ApiError(409, f"{source.name} differs from its saved review or the boxes "
+                                "cannot be restored; use --redetect or another output folder")
+        if redetect:
+            self._run_detection(scan)
+        done = self._write(scan)
+        print(done["report_line"], flush=True)
+        return cli.EXIT_DOUBTFUL if _result(scan, scan.current).doubtful else cli.EXIT_OK
+
     def _uploaded_copy(self, path: Path) -> Scan | None:
         """The scan on the page whose file has the same bytes as path, or None.
 
@@ -997,6 +1073,8 @@ class App:
         folder = self.out_dir if folder is None else folder
         if not _directly_in(path, folder):
             return f"it is not a file directly in {folder}"
+        if cli._is_input_file(path, self.input_paths):
+            return "it is one of the input scans"
         other = self._uploaded_copy(path)
         if other is None:
             return None
@@ -1071,7 +1149,7 @@ class App:
             raise ApiError(409, "nothing was saved, because these files would be written "
                                 "over: " + "; ".join(refused))
         image = self._image(scan)
-        if scan.needs_dpi and scan.dpi is not None:
+        if scan.dpi is not None and (scan.needs_dpi or scan.override_dpi is not None):
             # The photo files record the resolution given on the page.
             image = replace(image, dpi=scan.dpi, dpi_y=None)
         try:
@@ -1115,7 +1193,7 @@ class App:
                 if p.name in scan.written_photos}
         for name in sorted(set(owned) - {p.name for p in photos}, key=_photo_order):
             path = self.out_dir / name
-            if self._uploaded_copy(path) is not None:
+            if cli._is_input_file(path, self.input_paths) or self._uploaded_copy(path) is not None:
                 # One of the scans on the page; it is not an older photo.
                 continue
             try:
@@ -1148,6 +1226,7 @@ class App:
         data = {"version": FIXES_VERSION, "scan": scan.name, "fingerprint": scan.fingerprint,
                 "start": scan.start, "extension": scan.extension,
                 "dpi": scan.dpi if scan.needs_dpi else None,
+                "override_dpi": scan.override_dpi,
                 # Each box keeps its notes, so the scan is as doubtful when
                 # restored as it is now.
                 "boxes": [{**box.to_json(), "warnings": photo.warnings, "doubts": photo.doubts}
@@ -1167,27 +1246,34 @@ class App:
             return str(path)
 
     def save_all(self, body: dict) -> dict:
-        """Save every scan that the page has not opened, with its found boxes."""
+        """Save clean scans, including ones that have already been viewed."""
         force = body.get("force", False)
         if not isinstance(force, bool):
             raise ApiError(400, "force must be true or false")
         with self._lock:
             scans = list(self._scans.values())
-        saved, skipped, errors = [], [], []
+        dirty = body.get("edited", [])
+        if not isinstance(dirty, list) or not all(isinstance(i, str) for i in dirty):
+            raise ApiError(400, "edited must be a list of scan IDs")
+        dirty = set(dirty)
+        saved, skipped, edited, errors = [], [], [], []
         with self._saving_guard():
             for scan in scans:
-                self._save_one(scan, force, saved, skipped, errors)
-        return {"saved": saved, "skipped_doubtful": skipped, "errors": errors}
+                self._save_one(scan, force, scan.id in dirty, saved, skipped, edited, errors)
+        return {"saved": saved, "skipped_doubtful": skipped, "skipped_edited": edited, "errors": errors}
 
-    def _save_one(self, scan: Scan, force: bool, saved: list, skipped: list,
-                  errors: list) -> None:
+    def _save_one(self, scan: Scan, force: bool, dirty: bool, saved: list, skipped: list,
+                  edited: list, errors: list) -> None:
         """Save one scan for save_all, and record what happened."""
         if self.closing:
-            if not (scan.opened or scan.saved):
+            if scan.edited or dirty or not scan.saved:
                 errors.append(f"{scan.name}: not saved, because photosplit is stopping")
             return
         with scan.lock:
-            if scan.opened or scan.saved:
+            if scan.edited or dirty:
+                edited.append(scan.name)
+                return
+            if scan.saved:
                 return
             try:
                 self._ensure_boxes(scan)
@@ -1503,6 +1589,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json(200, app.open_scan(scan_id))
         if action == "dpi":
             return self._send_json(200, app.set_dpi(scan_id, body))
+        if action == "layout":
+            return self._send_json(200, app.confirm_layout(scan_id, body))
         if action == "check":
             return self._send_json(200, app.check(scan_id, body))
         if action == "crop-preview":
@@ -1529,14 +1617,14 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def make_server(out_dir: Path, default_dpi: float | None = None, port: int = 0,
-                detect: Callable[[np.ndarray, float | None], DetectResult] | None = None
-                ) -> WebServer:
+                detect: Callable[[np.ndarray, float | None], DetectResult] | None = None,
+                *, override_dpi: float | None = None) -> WebServer:
     """Make the server, bound to 127.0.0.1. Call serve_forever() to run it.
 
     When done, call server_close() and then app.close() to delete the
     temporary copies.
     """
-    app = App(out_dir, default_dpi, detect)
+    app = App(out_dir, default_dpi, detect, override_dpi=override_dpi)
     try:
         return WebServer(port, app)
     except BaseException:
@@ -1568,6 +1656,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dpi", metavar="N", type=cli._positive_number, default=None,
                         help="resolution for scans whose file records none, or a value "
                              "that cannot be right")
+    parser.add_argument("--override-dpi", metavar="N", type=cli._positive_number,
+                        help="use this scanner resolution for detection and export even if recorded")
     parser.add_argument("--port", metavar="N", type=_port, default=0,
                         help="port to listen on (default: any free port)")
     parser.add_argument("--no-browser", action="store_true",
@@ -1594,7 +1684,7 @@ def main(argv: list[str] | None = None) -> int:
         _error(f"the output folder {out_dir} is a file")
         return cli.EXIT_ERROR
     try:
-        server = make_server(out_dir, args.dpi, args.port)
+        server = make_server(out_dir, args.dpi, args.port, override_dpi=args.override_dpi)
     except OSError as exc:
         _error(f"cannot listen on 127.0.0.1 port {args.port}: {exc}")
         return cli.EXIT_ERROR

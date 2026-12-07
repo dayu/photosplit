@@ -26,19 +26,10 @@ def _box(center, width, height, angle=0.0):
                     touches_border=False, warnings=[], doubts=[])
 
 
-def _case(description):
-    """The check_packed case with this description (see check_packed.describe)."""
+def _bench(case):
+    """Run the original regression fixture independently of benchmark selection."""
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
     import check_packed
-    for _, rows in check_packed.fake_sets(True).values():
-        for _, case in rows:
-            if check_packed.describe(case) == description:
-                return check_packed, case
-    raise LookupError(description)
-
-
-def _bench(description):
-    check_packed, case = _case(description)
     pixels, truth = check_packed.make_case_scan(case)
     full = {**check_packed.DEFAULTS, **case}
     result = detect_photos(pixels, full["dpi"] if full["known"] else None)
@@ -122,8 +113,8 @@ def test_pale_sky_prints_that_fill_the_scan_keep_their_sky(gap, tilt):
     band along the scan edges is mostly sky, and its slow change was taken
     for a lid with a weaker lamp. Half of each print was cut away with no
     doubt."""
-    result, v = _bench(f"layout=three in a column, gap={gap}, tilt={tilt}, margin=0, seed=1, "
-                       "pictures=every print has a pale sky")
+    result, v = _bench(dict(layout="three in a column", gap=gap, tilt=tilt, margin=0, seed=1,
+                            pictures="every print has a pale sky"))
     assert v.kind == "right" or v.flagged, (v.kind, [p.doubts for p in result.photos])
 
 
@@ -133,7 +124,7 @@ def test_seam_beside_a_dark_line_is_not_joined_silently(radius, seed):
     """2x2 prints with rounded corners edge to edge, a dark line 2.5 mm
     from the seam in each picture: two prints in one 7x5 box need the doubt
     even when the pictures look alike along the line."""
-    result, v = _bench(f"radius={radius}, share=0.25, blur=0.0, half=False, tilt=0.0, "
-                       f"margin=10, layout=2x2, seed={seed}, "
-                       "pictures=dark line 2.5 mm from the seam")
+    result, v = _bench(dict(kind="seam", radius=radius, share=0.25, blur=0.0, half=False,
+                            tilt=0.0, margin=10, layout="2x2", seed=seed,
+                            pictures="dark line 2.5 mm from the seam"))
     assert v.kind == "right" or v.flagged, (v.kind, [p.doubts for p in result.photos])

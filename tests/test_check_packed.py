@@ -43,18 +43,22 @@ def test_pair_is_placed_by_its_real_closest_distance(tool, arrange, tilts, gap_m
     assert (np.array(canvas) - corners.max(axis=0)) * MM == pytest.approx([10.0, 10.0], abs=0.01)
 
 
-def test_every_set_has_cases_and_every_case_builds_its_settings(tool):
-    for full in (False, True):
-        sets = tool.fake_sets(full)
-        for name in ("classic", "dpi", "seeds", "pictures", "border", "lid", "shadow", "edge",
-                     "uneven", "resolution", "realgap", "sizes", "one"):
-            assert sets[name][1], name
+def test_synthetic_benchmark_case_selection(tool):
+    sets = tool.fake_sets(True)
     quick = {tool.case_key(case) for _, rows in tool.fake_sets(False).values() for _, case in rows}
-    large = {tool.case_key(case) for _, rows in tool.fake_sets(True).values() for _, case in rows}
-    assert len(quick) < 4000 < len(large)
+    large = {tool.case_key(case) for _, rows in sets.values() for _, case in rows}
+    assert len(quick) == 168 and quick < large
+    assert all(case.get("dpi", tool.DEFAULTS["dpi"]) > 200
+               for _, rows in sets.values() for _, case in rows)
     assert tool.chosen_sets(sets, ["classic"]).keys() >= {"classic", "classic layout"}
     with pytest.raises(SystemExit):
         tool.chosen_sets(sets, ["no such set"])
+
+
+def test_dpi_cutoff_uses_rendered_resolution_even_when_metadata_is_unknown(tool, monkeypatch):
+    cases = [{"known": False}, *[{"dpi": dpi, "known": False} for dpi in (199, 200, 201)]]
+    monkeypatch.setattr(tool, "more_sets", lambda: {"boundary": ("dpi", [("", c) for c in cases])})
+    assert tool.fake_sets(False, cut=True)["boundary"][1] == [("", cases[-1])]
 
 
 @pytest.mark.parametrize("what, share", [

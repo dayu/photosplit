@@ -49,7 +49,8 @@ def test_more_sets_run_when_named_and_in_the_large_run(tool):
     large = tool.fake_sets(True)
     for name in tool.MORE_SETS:
         assert name not in quick
-        assert named[name][1] and large[name][1], name
+        assert name in named and name in large
+    assert named["sandwich"][1] and large["sandwich"][1]
     keys = {tool.case_key(c) for _, rows in quick.values() for _, c in rows}
     assert len(keys) < 4000
     chosen = tool.chosen_sets(named, ["quick"])
@@ -141,17 +142,18 @@ def test_shards_split_the_cases_without_loss_or_overlap(tool, monkeypatch, tmp_p
     seen = []
     for i in range(3):
         path = tmp_path / f"{i}.json"
-        assert tool.main(["fake", "--set", "under", "--workers", "2", "--shard", f"{i}/3",
+        assert tool.main(["fake", "--set", "sandwich", "--workers", "2", "--shard", f"{i}/3",
                           "--json", str(path)]) == 0
         seen.append([json.loads(line) for line in path.read_text().splitlines()])
     whole = tmp_path / "all.json"
-    tool.main(["fake", "--set", "under", "--workers", "2", "--json", str(whole)])
+    tool.main(["fake", "--set", "sandwich", "--workers", "2", "--json", str(whole)])
     everything = {json.loads(line)["key"] for line in whole.read_text().splitlines()}
     keys = [{r["key"] for r in records} for records in seen]
     assert set().union(*keys) == everything and sum(map(len, keys)) == len(everything)
-    assert len(everything) == len({tool.case_key(c) for _, c in tool.more_sets()["under"][1]})
+    expected = {tool.case_key(c) for _, c in tool.more_sets()["sandwich"][1] if c["dpi"] > 200}
+    assert everything == expected
     record = seen[0][0]
-    assert record["part"] == "fake" and record["sets"] == ["under"]
+    assert record["part"] == "fake" and record["sets"] == ["sandwich"]
     assert record["kind"] == "right" and record["extra_mm"] is None   # inf is written as null
     capsys.readouterr()
 

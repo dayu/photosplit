@@ -327,6 +327,7 @@ def test_multi_page_tiff_reads_first_page(tmp_path):
         tif.write(second, photometric="minisblack")
     scan = read_image(path)
     assert np.array_equal(scan.pixels, first)
+    assert scan.page_count == 2 and "page 1 of 2" in scan.page_notice
     assert scan.dpi == 300.0
 
 
@@ -560,3 +561,19 @@ def test_error_is_an_exception_and_names_the_file(tmp_path):
     path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 50)
     with pytest.raises(ImageReadError, match="bad.png"):
         read_image(path)
+
+
+def test_quarter_turn_swaps_tiff_resolution_axes(tmp_path):
+    from photosplit.model import DetectResult, PhotoBox
+    from photosplit.save import write_scan_outputs
+
+    pixels = np.arange(600 * 400, dtype=np.uint16).reshape(400, 600)
+    scan = ScanImage(pixels, 100, None, "TIFF", dpi_y=200)
+    result = DetectResult([PhotoBox((300, 200), 600, 400, 0)])
+    saved = write_scan_outputs(scan, result, None, tmp_path, ("crop", ".tif"),
+                               tmp_path / "preview.jpg", turns=[90])
+    assert not saved.errors
+    crop = read_image(tmp_path / "crop_1.tif")
+    assert (crop.dpi, crop.dpi_y) == (200, 100)
+    assert crop.pixels.dtype == np.uint16
+    assert crop.pixels.shape == (600, 400)

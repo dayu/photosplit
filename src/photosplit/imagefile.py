@@ -93,8 +93,9 @@ def read_image(path: Path) -> ScanImage:
 
     try:
         kind = _format_of(data)
+        page_count = 1
         if kind == "TIFF":
-            pixels, dpi, icc, fmt = _read_tiff(data)
+            pixels, dpi, icc, fmt, page_count = _read_tiff(data)
         elif kind == "PNG":
             pixels, dpi, icc, fmt = _read_png(data)
         elif kind == "JPEG":
@@ -113,7 +114,8 @@ def read_image(path: Path) -> ScanImage:
     elif dpi_y == dpi_x:
         dpi_y = None
     return ScanImage(
-        pixels=pixels, dpi=dpi_x, icc_profile=icc or None, format=fmt, path=path, dpi_y=dpi_y
+        pixels=pixels, dpi=dpi_x, icc_profile=icc or None, format=fmt, path=path, dpi_y=dpi_y,
+        page_count=page_count
     )
 
 
@@ -354,7 +356,8 @@ def _read_tiff(data: bytes):
 
 def _read_tiff_page(data: bytes, errors: "_TifffileErrors"):
     with tifffile.TiffFile(io.BytesIO(data)) as tif:
-        page = tif.pages[0]  # only the first page of a multi-page file
+        page_count = len(tif.pages)
+        page = tif.pages[0]
         tags = page.tags
 
         unit_tag = tags.get("ResolutionUnit")
@@ -416,7 +419,7 @@ def _read_tiff_page(data: bytes, errors: "_TifffileErrors"):
         pixels = _from_opencv(arr)
         if orientation in _UNDO_ORIENTATION:
             pixels = _UNDO_ORIENTATION[orientation](pixels)
-    return pixels, dpi, icc, "TIFF"
+    return pixels, dpi, icc, "TIFF", page_count
 
 
 class _UseOtherDecoder(Exception):

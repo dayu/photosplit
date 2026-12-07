@@ -13,7 +13,7 @@
   <h1>photosplit</h1>
   <div id="out-dir-line">Photos are saved to <code id="out-dir">...</code></div>
   <div class="top-buttons">
-    <button type="button" id="save-all" aria-label="Save all scans not opened yet">Save all</button>
+    <button type="button" id="save-all" aria-label="Save all clean scans">Save all</button>
     <button type="button" id="quit" aria-label="Quit photosplit">Quit</button>
   </div>
 </header>
@@ -58,6 +58,7 @@
         <input type="number" id="dpi" aria-label="Scan resolution in dpi" min="1" step="1">
       </span>
       <span class="sep"></span>
+      <button type="button" id="use-layout">Use this layout for this batch</button>
       <button type="button" id="save" class="primary" aria-label="Save this scan">Save</button>
     </div>
     <div id="viewport" tabindex="0" aria-label="Scan">

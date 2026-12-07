@@ -466,19 +466,18 @@ def test_save_all_skips_doubtful_until_forced(tmp_path):
         started.call("POST", f"/api/scans/{opened['id']}/open", {})
 
         result = started.call("POST", "/api/save-all", {"force": False})
-        assert [s["name"] for s in result["saved"]] == ["good.png"]
+        assert [s["name"] for s in result["saved"]] == ["good.png", "open.png"]
         assert result["saved"][0]["written"][:2] == ["good_1.png", "good_2.png"]
         assert result["skipped_doubtful"] == ["bad.png"]
         assert result["errors"] == []
         assert not (tmp_path / "out" / "bad_1.png").exists()
-        # A scan the page has opened is left to the page.
-        assert not (tmp_path / "out" / "open_1.png").exists()
+        assert (tmp_path / "out" / "open_1.png").exists()
 
         result = started.call("POST", "/api/save-all", {"force": True})
         assert [s["name"] for s in result["saved"]] == ["bad.png"]
         assert (tmp_path / "out" / "bad_1.png").exists()
         statuses = {s["id"]: s["status"] for s in started.call("GET", "/api/state")["scans"]}
-        assert statuses == {good["id"]: "saved", bad["id"]: "saved", opened["id"]: "opened"}
+        assert statuses == {good["id"]: "saved", bad["id"]: "saved", opened["id"]: "saved"}
         started.call("POST", "/api/save-all", {"force": "yes"}, expect=400)
     finally:
         started.close()
@@ -1353,12 +1352,12 @@ def test_write_text_atomic_uses_its_own_temp_file(tmp_path, monkeypatch):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["a.boxes.json", "a.boxes.json.tmp"]
 
 
-@pytest.mark.parametrize("step", ["_write_jpeg", "_dpi_settings", "_fixes_on_disk"])
+@pytest.mark.parametrize("step", ["_write_jpeg", "_dpi_settings", "fixes_in"])
 def test_failed_upload_after_the_copy_removes_the_copy(client, tmp_path, monkeypatch, step):
     def fail(*args, **kwargs):
         raise OSError(28, "No space left on device")
 
-    owner = web if step == "_write_jpeg" else web.App
+    owner = web.App if step == "_dpi_settings" else web
     monkeypatch.setattr(owner, step, fail)
     result = client.upload("v.png", scan_bytes(tmp_path, "v.png"), expect=500)
     assert "No space left on device" in result["error"]

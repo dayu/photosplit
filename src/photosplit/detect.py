@@ -42,7 +42,8 @@ import warnings
 import cv2
 import numpy as np
 
-from .layout import touching_layout
+from .layout import rounded_layout, size_guided_layout, touching_layout
+from .batch_layout import BatchLayout
 from .model import MAX_SCAN_INCHES, DetectResult, PhotoBox
 
 # ---------------------------------------------------------------------------
@@ -949,6 +950,10 @@ DOUBT_GAP_INSIDE = (
 DOUBT_MAY_BE_ONE = (
     "this photo was separated from the next one along a straight line, the "
     "two may be parts of one photo"
+)
+DOUBT_INFERRED_LAYOUT = (
+    "the crop positions follow the three-landscape, two-portrait arrangement, "
+    "some photo edges have no visible gap"
 )
 # A photo that the line of such a cut, carried on, crosses from side to side.
 DOUBT_CUT_RUNS_ON = (
@@ -9628,7 +9633,8 @@ def _two_sheets(pixels: np.ndarray, a: PhotoBox, b: PhotoBox, others: list[Photo
     apart = abs(widths[1] - widths[0]) >= step
     along_other = ends[1][1] - ends[0][1]
     along_other = along_other / max(float(np.linalg.norm(along_other)), 1e-6)
-    opened = closed = measured = False
+    opened = measured = False
+    closed = 0
     full_h, full_w = pixels.shape[:2]
     outlines = [box.corners().astype(np.float32) for box in others]
     # How far the curves of _gap_end reach: out onto the lid, and to both
@@ -9658,16 +9664,20 @@ def _two_sheets(pixels: np.ndarray, a: PhotoBox, b: PhotoBox, others: list[Photo
         if abs(place_b - place_a) >= step:
             apart = True
             continue
-        closed |= _light_line_end(pixels, own, other, sign, along, outward, dpi)
-        if width < max(GAP_END_MIN_MM * per_mm, 3.0):
-            continue
-        found = _gap_end(pixels, own, other, sign, along, dpi, along_other)
-        if found is None:
-            continue
-        measured = True
-        opened |= found > 0
-        closed |= found < 0
+        end_closed = _light_line_end(pixels, own, other, sign, along, outward, dpi)
+        if width >= max(GAP_END_MIN_MM * per_mm, 3.0):
+            found = _gap_end(pixels, own, other, sign, along, dpi, along_other)
+            if found is not None:
+                measured = True
+                opened |= found > 0
+                end_closed |= found < 0
+        closed += int(end_closed)
     if closed and not (opened or apart):
+        # A single light closure can be the rim of a pale print. When both
+        # pictures lost the same paper border, keep their independent edges.
+        if closed == 1 and any(d.endswith(DOUBT_CUT_SHORT_BOTH.split("{size}")[1])
+                               for d in set(a.doubts).intersection(b.doubts)):
+            return "unclear"
         return "one"
     if opened and not closed:
         return "two"
@@ -10660,41 +10670,161 @@ def _output_order(boxes: list[PhotoBox]) -> list[PhotoBox]:
 
 
 def _recover_touching_layout(pixels, dpi, pixel_height, result):
-    """Check the recurring layout when doubtful regions cover most of the scan."""
+    """Try the built-in stepped layout in scan and occupied-group coordinates."""
+    if result.background_is_dark or not 1 <= len(result.photos) <= 5:
+        return
+    if len(result.photos) == 5 and not any(DOUBT_CUT_CROSSES in p.doubts for p in result.photos):
+        return
     h, w = pixels.shape[:2]
-    if (result.background_is_dark or len(result.photos) >= 5
-            or not any(JOINED_DOUBTS.intersection(p.doubts) for p in result.photos)
-            or sum(p.width * p.height for p in result.photos) < .86 * h * w):
-        return
-    quads = touching_layout(pixels, pixel_height)
+    polygons = [p.corners() for p in result.photos]
+    corners = np.concatenate(polygons)
+    # Retain glass for the edge fits, including the shorter stack's shelf.
+    rim = max(3, round(.008 * min(np.ptp(corners, axis=0))))
+    left, top = np.clip(np.floor(corners.min(axis=0)) - rim, (0, 0), (w, h)).astype(int)
+    right, bottom = np.clip(np.ceil(corners.max(axis=0)) + rim, (0, 0), (w, h)).astype(int)
+    windows = [(0, 0, w, h)]
+    if max(left, top, w - right, h - bottom) > rim:
+        windows.append((left, top, right, bottom))
+    for x, y, end_x, end_y in windows:
+        width, height = end_x - x, end_y - y
+        if min(width, height) < 320 or max(width, height) > 2 * min(width, height):
+            continue
+        ratio = height * pixel_height / width
+        if not (1.08 < ratio < 1.5 or 1/1.5 < ratio < 1/1.08):
+            continue
+        scale = 320 / max(width, height)
+        mask = np.zeros((round(height * scale), round(width * scale)), np.uint8)
+        for poly in polygons:
+            cv2.fillConvexPoly(mask, np.rint((poly - (x, y)) * scale).astype(np.int32), 1)
+        if mask.mean() < .86:
+            continue
+        if (x, y, end_x, end_y) != windows[0] and not _glass_outside_group(pixels, x, y, end_x, end_y):
+            continue
+        if _try_touching_layout(pixels[y:end_y, x:end_x], dpi, pixel_height, result,
+                                (x, y), (w, h)):
+            return
+
+
+def _glass_outside_group(pixels, x, y, right, bottom):
+    """Verify that removing the margins only trims exposed lid."""
+    stride = max(1, max(pixels.shape[:2]) // 480)
+    strips = [pixels[:y:stride, ::stride], pixels[bottom::stride, ::stride],
+              pixels[y:bottom:stride, :x:stride], pixels[y:bottom:stride, right::stride]]
+    channels = pixels.shape[2] if pixels.ndim == 3 else 1
+    samples = np.concatenate([s.reshape(-1, channels) for s in strips])
+    samples = samples.astype(np.float32) * _level_scale(pixels)
+    lid = np.median(samples, axis=0)
+    return lid.min() >= 130 and (abs(samples - lid).max(axis=1) > 20).mean() < .003
+
+
+def _try_touching_layout(pixels, dpi, pixel_height, result, origin, scan_size):
+    h, w = pixels.shape[:2]
+    joined = any(JOINED_DOUBTS.intersection(p.doubts) for p in result.photos)
+    cut_warning = any(DOUBT_CUT_CROSSES in p.doubts for p in result.photos)
+    five = len(result.photos) == 5
+    quads = touching_layout(pixels, pixel_height) if not five else None
+    measured = rounded_layout(pixels, pixel_height) if not five else None
+    paired_openings = False
+    if measured is not None:
+        physical_quads, complete = measured
+        if quads is None or complete:
+            # Preserve the photographic fit when both methods agree on the
+            # cuts. Its long edges also work when rounded tips are clipped.
+            agree = (quads is not None and quads.shape == physical_quads.shape
+                     and np.max(np.abs(quads - physical_quads) / (w, h)) < .012)
+            if not agree:
+                quads = physical_quads
+            paired_openings = True
+    possible_joins = None
+    continuous = False
+    if quads is None or not paired_openings:
+        guided = size_guided_layout(pixels, pixel_height)
+        if guided is not None:
+            proposed, joins, through = guided
+            # Four rounded outer corners and uninterrupted paper on both
+            # sides can contradict a five-crop fit based on picture changes.
+            if quads is None or (through and len(proposed) < len(quads)):
+                quads, possible_joins, continuous = proposed, joins, through
+                paired_openings = True
+    inferred = False
     if quads is None:
-        return
+        if not (joined or cut_warning):
+            return
+        missing_edge = any(DOUBT_EDGE_NOT_MEASURED in p.doubts for p in result.photos)
+        if five or (len(result.photos) != 1 and not (cut_warning or missing_edge)):
+            return
+        common = size_guided_layout(pixels, pixel_height, infer_seams=True)
+        if common is None:
+            return
+        quads, possible_joins, _ = common
+        # Keep a plausible grouping of whole panels. For multiple crops the
+        # replacement must repair a panel clipped or divided by the first pass.
+        if len(result.photos) > 1 and all(
+            any(_overlap_area(old.corners(), quad + origin) >= .92 * cv2.contourArea(quad.astype(np.float32))
+                for old in result.photos) for quad in quads
+        ):
+            return
+        inferred = True
     boxes = []
-    for quad in quads:
+    for index, quad in enumerate(quads + origin):
         rect = cv2.minAreaRect(quad.astype(np.float32))
         center, width, height, angle = _normalize_rect(cv2.boxPoints(rect))
-        box = PhotoBox(center, width, height, angle)
+        box = PhotoBox(center, width, height, angle, inferred_layout=inferred)
         physical = box.side_lengths(1, pixel_height)
         if dpi is not None and (min(physical) < MIN_SHORT_SIDE_INCHES * dpi
                                 or max(physical) < MIN_LONG_SIDE_INCHES * dpi):
             return
-        box.touches_border = bool((quad <= 1).any() or (quad >= (w - 1, h - 1)).any())
+        box.touches_border = bool((quad <= 1).any() or (quad >= np.subtract(scan_size, 1)).any())
         if box.touches_border:
             box.doubts.append(DOUBT_TOUCHES_BORDER)
+        if possible_joins is not None and possible_joins[index]:
+            box.doubts.append(DOUBT_GAP_INSIDE)
         box.doubts.append(DOUBT_MAY_BE_ONE)
         _warn_about_size(box, dpi)
         boxes.append(box)
+    if five and not continuous:
+        # Five boxes can still include a joined pair and two pieces of one
+        # print. Require a warned crop to cross two independently measured
+        # sheets before revising an existing five-crop result.
+        if not any(sum(_overlap_area(old.corners(), b.corners()) > .15 * old.width * old.height
+                       for b in boxes) >= 2 for old in result.photos if DOUBT_CUT_CROSSES in old.doubts):
+            return
     if len(result.photos) > 1:
-        boxes = _match_touching_layout(result.photos, boxes)
+        boxes = _match_touching_layout(result.photos, boxes, paired_openings=paired_openings,
+                                       guided=possible_joins is not None)
     if boxes:
         result.photos = _output_order(boxes)
+        if inferred:
+            result.doubts.append(DOUBT_INFERRED_LAYOUT)
+        return True
 
 
-def _match_touching_layout(original, candidate):
-    """Each old region must account for a distinct set of whole measured prints."""
+def _match_touching_layout(original, candidate, *, paired_openings=False, guided=False):
+    """Keep reliable crops and account for the area of every uncertain cut."""
     combined = []
     assigned = set()
+    uncertain = []
     for old in original:
+        if guided and DOUBT_EDGE_NOT_MEASURED in old.doubts:
+            # A pale end can disappear from the initial crop. Restore it
+            # only when the new box contains that crop and three sides agree.
+            oc = old.corners()
+            extent = np.r_[oc.min(axis=0), oc.max(axis=0)]
+            matches = []
+            for part in candidate:
+                pc = part.corners()
+                overlap = _overlap_area(oc, pc)
+                same = np.abs(extent - np.r_[pc.min(axis=0), pc.max(axis=0)])
+                if (overlap >= .96 * old.width * old.height
+                        and overlap >= .70 * part.width * part.height
+                        and sum(same <= .012 * min(part.width, part.height)) >= 3):
+                    matches.append(part)
+            if len(matches) == 1:
+                uncertain.append(matches[0])
+                continue
+        if DOUBT_CUT_CROSSES in old.doubts or (guided and JOINED_DOUBTS.intersection(old.doubts)):
+            uncertain.append(old)
+            continue
         parts = _inside_box(old, candidate)
         if not parts or any(id(p) in assigned for p in parts):
             return None
@@ -10703,18 +10833,45 @@ def _match_touching_layout(original, candidate):
         if (sum(overlap) < .85 * old.width * old.height
                 or any(a < .96 * p.width * p.height for a, p in zip(overlap, parts))):
             return None
-        if len(parts) == 1 and DOUBT_CUT_CROSSES not in old.doubts:
+        if len(parts) == 1:
             combined.append(old)
             continue
-        if len(parts) > 1 and not JOINED_DOUBTS.intersection(old.doubts):
+        # A whole column can look like a single clean crop to the size
+        # check. Two measured corner openings corroborate each new cut.
+        if not paired_openings and not JOINED_DOUBTS.intersection(old.doubts):
             return None
-        # A crop made by an uncertain cut can extend into the empty shelf.
-        # Keep the original cut warning on its newly measured paper edges.
-        for p in parts:
-            if DOUBT_CUT_CROSSES in old.doubts:
-                p.doubts.append(DOUBT_CUT_CROSSES)
         combined.extend(parts)
-    return combined if len(assigned) == len(candidate) else None
+    remaining = [p for p in candidate if id(p) not in assigned]
+    if not uncertain or not remaining:
+        return combined if not uncertain and not remaining else None
+    # A cut across a picture can bisect a real print or produce overlapping
+    # old boxes. Compare their union with the newly measured prints, while
+    # still requiring sufficient coverage of every individual box.
+    if (not _layout_covered(uncertain, remaining, .85)
+            or not _layout_covered(remaining, uncertain, .96)):
+        return None
+    for p in remaining:
+        p.doubts.append(DOUBT_CUT_CROSSES)
+    return combined + remaining
+
+
+def _layout_covered(boxes, covering, fraction):
+    polygons = [p.corners() for p in boxes + covering]
+    corners = np.concatenate(polygons)
+    origin = corners.min(axis=0)
+    scale = 600 / np.ptp(corners, axis=0).max()
+    polygons = [np.rint((poly - origin) * scale).astype(np.int32) for poly in polygons]
+    width, height = np.concatenate(polygons).max(axis=0) + 1
+    union = np.zeros((height, width), np.uint8)
+    for poly in polygons[len(boxes):]:
+        cv2.fillConvexPoly(union, poly, 1)
+    box = np.empty_like(union)
+    for poly in polygons[:len(boxes)]:
+        box.fill(0)
+        cv2.fillConvexPoly(box, poly, 1)
+        if np.count_nonzero(box & union) < fraction * np.count_nonzero(box):
+            return False
+    return True
 
 
 def _warn_about_size(box, dpi):
@@ -10726,8 +10883,132 @@ def _warn_about_size(box, dpi):
         box.warnings.append(WARN_RATIO)
 
 
+DOUBT_BATCH_JOIN = "this crop covers several positions in the reviewed layout; check the paper edges"
+DOUBT_BATCH_SPLIT = "several crops occupy one position in the reviewed layout; check for a single sheet"
+
+
 @_keeps_scan_results
-def detect_photos(pixels: np.ndarray, dpi: float | None, *, pixel_height: float = 1.0) -> DetectResult:
+def _measure_slot(pixels, slot, dpi, nominal_dpi, pixel_height):
+    """Refit on the original pixels. A window edge cannot supply a paper edge."""
+    h, w = pixels.shape[:2]
+    corners = slot.corners()
+    margin = .16 * min(slot.width, slot.height)
+    left, top = np.maximum(0, np.floor(corners.min(0) - margin)).astype(int)
+    right, bottom = np.minimum((w, h), np.ceil(corners.max(0) + margin)).astype(int)
+    if min(right - left, bottom - top) < 32:
+        return None
+    local, _ = _separate_regions(pixels[top:bottom, left:right], dpi, nominal_dpi,
+                                 pixel_height=pixel_height)
+    for box in local.photos:
+        points = box.corners() + (left, top)
+        if (np.any(points.min(0) <= (left + 2, top + 2))
+                or np.any(points.max(0) >= (right - 2, bottom - 2))):
+            continue
+        if np.linalg.norm(points - corners, axis=1).max() < .09 * min(slot.width, slot.height):
+            return replace(box, center=(box.center[0] + left, box.center[1] + top))
+    return None
+
+
+def _reviewed_whole_sheet(pixels, dpi, nominal_dpi, a, b, others):
+    """Reunite two inferred panels only across an unmeasured, shared edge."""
+    if not (a.inferred_layout and b.inferred_layout):
+        return None
+    outward, _, ends = _facing_ends(a, b)
+    separation = max(abs((end - start) @ outward) for start, end, _ in ends)
+    if separation > max(2, _touching_px(nominal_dpi)):
+        return None
+    whole = _joined_box(a, b, dpi)
+    if (not _layout_covered([whole], [a, b], .98)
+            or _two_sheets(pixels, a, b, others, nominal_dpi) in (None, "two", "step")):
+        return None
+    whole.doubts.append("the reviewed layout keeps this sheet whole across an inferred seam")
+    return whole
+
+
+def _slot_has_paper(pixels, slot, nominal_dpi):
+    """Check the middle of an unmatched position against the measured lid."""
+    work = _working_copy(pixels, nominal_dpi)
+    bg, spread, _ = _lid_band(work, _work_dpi(nominal_dpi))
+    scale = np.array(work.shape[1::-1]) / pixels.shape[1::-1]
+    center = np.array(slot.center)
+    half = min(slot.width, slot.height) * .22
+    lo = np.clip(((center - half) * scale).astype(int), 0, work.shape[1::-1])
+    hi = np.clip(((center + half) * scale).astype(int), 0, work.shape[1::-1])
+    patch = work[lo[1]:hi[1], lo[0]:hi[0]]
+    return patch.size > 0 and (np.abs(patch - bg).max(axis=2) > max(20, 4 * spread)).mean() > .5
+
+
+def _apply_batch_layout(pixels, dpi, nominal_dpi, pixel_height, result, layout):
+    slots = layout.align(result.photos, pixel_height, dpi)
+    if not slots:
+        return
+    # Assign by visible area. Keep independently measured crops, including
+    # every extra sheet. A clean empty slot contributes no output.
+    overlap = np.array([[_overlap_area(p.corners(), slot.corners()) for slot in slots]
+                        for p in result.photos])
+    slot_area = np.array([s.width * s.height for s in slots])
+    sheet_area = np.array([p.width * p.height for p in result.photos])
+    inside = overlap > .85 * slot_area
+    parts = overlap > .85 * sheet_area[:, None]
+    combined = {}
+    for j in range(len(slots)):
+        pieces = np.flatnonzero(parts[:, j])
+        if len(pieces) > 1 and overlap[pieces, j].sum() > .85 * slot_area[j]:
+            if len(pieces) == 2 and not any(i in combined for i in pieces):
+                a, b = [result.photos[i] for i in pieces]
+                others = [p for p in result.photos if p is not a and p is not b]
+                whole = _reviewed_whole_sheet(pixels, dpi, nominal_dpi, a, b, others)
+                if whole is not None:
+                    combined[pieces[0]] = whole
+                    combined[pieces[1]] = None
+                    continue
+            for i in pieces:
+                result.photos[i].doubts.append(DOUBT_BATCH_SPLIT)
+
+    kept = []
+    for i, old in enumerate(result.photos):
+        if i in combined:
+            if combined[i] is not None:
+                kept.append(combined[i])
+            continue
+        positions = np.flatnonzero(inside[i])
+        if len(positions) < 2 or overlap[i, positions].sum() < .82 * sheet_area[i]:
+            kept.append(old)
+            continue
+        measured = []
+        for j in positions:
+            if np.count_nonzero(overlap[:, j] > .1 * slot_area[j]) != 1:
+                break
+            box = _measure_slot(pixels, slots[j], dpi, nominal_dpi, pixel_height)
+            if box is None:
+                break
+            measured.append(box)
+        neighbours = [p for p in result.photos if p is not old]
+        # A narrow printed stripe can look like two paper edges in the
+        # local windows. Check its ends against the full scan before cutting.
+        if (len(measured) == len(positions) and _layout_covered([old], measured, .85)
+                and all(_two_sheets(pixels, a, b, neighbours + [p for p in measured if p is not a and p is not b],
+                                    nominal_dpi) in (None, "two")
+                        for i_a, a in enumerate(measured) for b in measured[i_a + 1:])):
+            for box in measured:
+                box.doubts.append(DOUBT_MAY_BE_ONE)
+            kept.extend(measured)
+        else:
+            old.doubts.append(DOUBT_BATCH_JOIN)
+            kept.append(old)
+    for j in np.flatnonzero(overlap.max(axis=0) < .05 * slot_area):
+        box = _measure_slot(pixels, slots[j], dpi, nominal_dpi, pixel_height)
+        if box is None:
+            if _slot_has_paper(pixels, slots[j], nominal_dpi):
+                result.doubts.append(f"paper may have been left out at position {j + 1} in the reviewed layout")
+        elif not any(_overlap_area(p.corners(), box.corners()) > .05 * box.width * box.height for p in kept):
+            kept.append(box)
+    result.photos = _output_order(kept)
+
+
+@_keeps_scan_results
+def detect_photos(pixels: np.ndarray, dpi: float | None, *, pixel_height: float = 1.0,
+                  layout: BatchLayout | None = None) -> DetectResult:
     """Find every photo in a scan.
 
     pixels: (H, W) grayscale or (H, W, 3) RGB, uint8 or uint16.
@@ -10735,6 +11016,7 @@ def detect_photos(pixels: np.ndarray, dpi: float | None, *, pixel_height: float 
         skipped and the minimum size rule uses the scan area.
 
     pixel_height is the physical height of a pixel divided by its width.
+    layout optionally supplies additional search positions from a reviewed scan.
 
     The photos come back in output order with warnings and doubts filled in.
 
@@ -10827,18 +11109,20 @@ def detect_photos(pixels: np.ndarray, dpi: float | None, *, pixel_height: float 
                 photo.doubts.append(DOUBT_GAP_INSIDE)
     if not result.background_is_dark:
         _cut_runs_on(result.photos, nominal_dpi)
-    if not result.background_is_dark:
         _left_out_doubts(result, pixels.shape, dpi, nominal_dpi)
-        _photos_inside_photos(result)
-        if (gaps is not None and gaps.other_lid and gaps.lid is not None
-                and _picture_left_at_edge(pixels, result.photos, gaps.lid, nominal_dpi)):
-            result.doubts.append(DOUBT_EDGE_PICTURE_LEFT)
     # The retry can reveal that a cut crosses a picture on a retained
     # print. Keep that measurement without suppressing the separate seam
     # and low-resolution checks above, which also inspect its doubts.
     for photo in retained_cut_doubts:
         photo.doubts.append(DOUBT_CUT_CROSSES)
     _recover_touching_layout(pixels, dpi, pixel_height, result)
+    if layout is not None:
+        _apply_batch_layout(pixels, dpi, nominal_dpi, pixel_height, result, layout)
+    if not result.background_is_dark:
+        _photos_inside_photos(result)
+        if (gaps is not None and gaps.other_lid and gaps.lid is not None
+                and _picture_left_at_edge(pixels, result.photos, gaps.lid, nominal_dpi)):
+            result.doubts.append(DOUBT_EDGE_PICTURE_LEFT)
     for photo in result.photos:
         if _exceeds_print_aspect(photo, pixel_height):
             photo.doubts.append(DOUBT_PRINT_ASPECT)

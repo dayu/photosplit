@@ -160,3 +160,63 @@ for donor in (8, 9, 10):
                             pixels.shape, 1.5 * dpi / 25.4)
             print(donor, gap_mm, len(truth), len(found.photos), verdict.kind, verdict.flagged)
 ```
+
+## Recognition accuracy audit, 2026-12-08
+
+The baseline is commit `37e335c`. A successful page exports one crop per physical sheet, retaining its visible paper and borders. A split through one sheet, a join of two sheets, an extra crop or an edge outside tolerance fails the entire page. In the measurements below, the tolerance is 1 mm for simulated pages and 1.5 mm for physically scaled hand marks. Marks made on 600-pixel previews have a separate pixel tolerance. Distances are maxima over visible polygons. A 2 mm border lost on two adjacent sides therefore produces about 2.83 mm of missing extent at the corner.
+
+### Original scans and changed copies
+
+The originals present in the workspace give 65 physical prints on 16 distinct pages after deduplication. All 16 returned the expected count with the CLI's default DPI selection. Eight have corner marks. The two with physically scaled marks passed at 1.5 mm. The other six passed the existing 4 px criterion on a 600 px preview, with maximum coordinate errors ranging from 2.05 to 3.92 px. The other eight pages have count checks. The historical `8-failed.jpg` is a numbered preview of `8.jpg`. The originals have been used during development. [Physical marks](tests/real_truth.py) · [Preview marks and checks](tests/test_touching_layout.py)
+
+Two of the original pages supply 114 geometry records including changes of orientation, cropping, recompression, blank margins and supplied DPI. Corrected scoring gives 33 right, 57 joins, 23 oversized and one with missing paper. Of the 81 wrong records, 25 have the correct number of crops. All 20 records with added 8 mm margins fail. They cover several transformations and DPI settings of the same two acquisitions. In the A scan, a crop of the middle of the page with known DPI produced one crop for three visible sheets. The only doubt described contact with the scanner edge. The benchmark counts this as a silent join. Its definition of silence concerns warnings relevant to the error. [Real benchmark and transform recipes](tools/check_packed.py)
+
+The scorer now clips the hand marks to the paper visible on the original glass before it pads or rotates the scan. For the 32 affected records, holding all predictions fixed changed the number scored as missing paper from 27 to zero. Of those 27, 23 had joined sheets, two had excess crop and two met tolerance. The scorer also counts an extra, entirely off-glass box as an erroneous output. It produces a blank file on export. [Per-record rescoring](out/recognition-audit-20261208/rotated-truth.json) · [Scoring tests](tests/test_judge.py)
+
+### Full synthetic benchmark at 600 DPI
+
+| Case family | Wrong pages | All pages |
+| --- | ---: | ---: |
+| Packed grids | 10 | 660 |
+| Edge-to-edge seam cases | 2 | 48 |
+| Two columns separated along one line | 37 | 80 |
+| **Total** | **49** | **788** |
+
+The frozen baseline and the final working tree agree on all 788 case verdicts, counts, warning classifications, and maximum missing and excess distances. The 49 failures comprise 43 joins, four oversized crops and two pages with missing or split paper. In the two-column family, all 12 pages with no contact passed, as did all 12 with only corner contact. When the columns touched along a length, 37 of the other 56 pages failed. Fixing all 37 in isolation would leave 12 errors and give about a fourfold improvement on this particular mixture.
+
+Every one of these 49 errors had a relevant doubt. Applying the default CLI doubt criterion accepted only 271/788 pages, all correct. The other 517 pages included 468 geometrically correct pages. In the 114 marked real-image records the same criterion accepted zero pages, so the error rate *among accepted pages* there is undefined. The CLI still writes its best crops on a doubtful page and returns status 1. These acceptance counts describe what would pass a downstream check for status 0. [Paired comparison and totals](out/recognition-audit-20261208/summary.json) · [600 DPI records](out/recognition-audit-20261208/packed-600.jsonl) · [Real records](out/recognition-audit-20261208/real.jsonl)
+
+```sh
+.venv/bin/python tools/check_packed.py fake --full --fake-dpi 600 --workers 8 --json /tmp/packed-600.jsonl
+.venv/bin/python tools/check_packed.py real --workers 8 --json /tmp/packed-real.jsonl
+.venv/bin/python tools/compare_capture.py
+```
+
+### Change one capture condition at a time
+
+The baseline comparison uses two pairs of square-cornered prints, three seeds, no shadow, a known 600 DPI and fixed picture content across each gap sweep. The first pair contains two 3.5 × 5 inch prints. The second contains a 2.5 × 4 and a 3.5 × 4 inch print. With no gap their joint outline is a standard 4 × 6 inch rectangle.
+
+| Measured gap | Correct pages | Joined pages | Joins without a relevant doubt | Correct pages sent to review |
+| --- | ---: | ---: | ---: | ---: |
+| 0 mm | 0/6 | 6 | 3 | 0 |
+| 0.13 mm | 3/6 | 3 | 3 | 3 |
+| 1 mm | 3/6 | 3 | 3 | 3 |
+| 3 mm | 6/6 | 0 | 0 | 3 |
+
+On the zero-gap pages, a template from a different verified page brought the three silent joins to review. All six pages still contained a joined crop. On three further pages with a 2 mm white paper border, changing the simulated light lid level from 250 to 236 recovered the border on every page. Maximum missing extent fell from 2.865 mm to 0.052 mm. The printed pictures, paper and DPI stayed fixed. On the separate archived 600 DPI controls both touching pairs and the white border failed silently. A correct count on the white-border control hid 2.86 mm of missing extent. [Capture comparison and replay script](tools/compare_capture.py) · [Capture results](out/recognition-audit-20261208/capture-baseline.csv) · [Archived border comparison](out/known-failures-600dpi/white-border-comparison.png)
+
+### Which changes are worth pursuing?
+
+**Handle blank glass and partial layouts first.** On the two marked originals with 8 mm added on all sides, both known and unknown DPI passed the existing outside-glass check. The occupied windows still included excess margin. The layout checks returned no accepted alternative. Running the full detector again on those same windows gave 0/4 pages within 1.5 mm. Cropping at the exact original scan boundary, known only from test construction, gave 3/4. For the next change, test how well the proposed window and each crop follow the paper, including clipped edges, missing sheets and the exposed shelf. The five-box recovery candidate on B included 38.75 mm of extra material with DPI withheld and 38.87 mm with DPI supplied. Retain a single-sheet collage with an interior stripe as a negative control. [Window coordinates, branch trace and measured outcomes](out/recognition-audit-20261208/window-probe.jsonl)
+
+**Show the disputed seam when a batch layout disagrees.** We transferred a four-slot or five-slot template from a different donor pilot to the same 24 matched stress pages at 320 DPI. Automatic detection passed 20/24. With the four-slot template, four-sheet results improved from 10/12 to 12/12 and five-sheet results fell from 10/12 to 8/12. The five-slot template gave the same 20/24 total as automatic detection. A magnified view of both endpoints and an explicit split/keep choice would let the operator resolve exactly which paper was on the glass. [Per-page template results](out/recognition-audit-20261208/template-transfer.csv)
+
+**Measure the cost of a new warning.** On the 1 mm unequal-pair controls, the gap search proposed both paper boxes. Their union fit the standard 4 × 6 size, and the measurements at the ends of the strip left its interpretation uncertain. The production detector kept the union. A trial rule added a doubt on all three incorrect 600 DPI pages. On six correctly cropped single sheets printed with two pictures and a lid-colored divider, it added two false alarms at the same resolution. All three pairs still exported as one crop. We discarded this rule. [Capture trial outputs](out/recognition-audit-20261208/rejected-warning.csv) · [Single-sheet controls](out/recognition-audit-20261208/single-sheet-controls.csv)
+
+One production fix handles an empty background sample in the coarse lid model. Two packed 150 DPI examples formerly raised an exception. They now return crops with relevant doubts, with eight crops for seven sheets and one crop for three. Both pages still fail the geometry check. The same two layouts at 300 and 600 DPI produced the same geometry before and after the fix. [Regression case](tests/test_review_cases.py)
+
+### How to test a hundredfold reduction
+
+Freeze the baseline, candidate, scoring tolerances and operating rules before the blind test. Keep each scanner session, print set and all derivatives together. Sample the actual scanning workflow, recording paper count and visible polygons independently of the predictions. Run both versions on the same pages. Report wrong pages / all pages, silently wrong pages / all pages, wrong automatically accepted pages / automatically accepted pages, and the share sent for review. Report failures after human review and actual correction time separately if the claim includes review. Keep a random sample of accepted pages in the manual audit.
+
+For a previously established 1% wrong-page rate, the hundredfold target is 0.01%. With zero errors on independent representative pages, the one-sided 95% upper bound is `1 - 0.05**(1/n)`. Reaching 0.01% requires 29,956 such pages. If the baseline is also estimated, use a confidence interval for the paired risk ratio accounting for session clustering. Freeze a minimum automatic acceptance rate when making a claim about unattended exports. The stress counts above measure behavior under controlled changes. They cannot supply that deployment denominator.

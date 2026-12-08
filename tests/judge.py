@@ -38,9 +38,9 @@ PIECE_SHARE = 0.05
 
 
 def visible_polygon(corners, shape) -> np.ndarray | None:
-    """The part of a convex four-corner shape that lies on the scan.
+    """The part of a convex outline that lies on the scan.
 
-    corners: four (x, y) points in any order around the shape. Returns the
+    corners: (x, y) points in any order around the shape. Returns the
     clipped polygon as float32 (N, 2), or None when nothing is on the scan.
     """
     h, w = shape[:2]
@@ -166,9 +166,10 @@ def judge(photos, scan_doubts, truth_corners, shape, tolerance_px: float) -> Ver
     for f in joins:
         held = [t for t in range(len(prints)) if share[t, f] >= HOLD_SHARE]
         faults.append(Fault("join", held, [f], math.inf))
-    for f, box in enumerate(boxes):
-        if box is not None and f not in used:
-            # A photo that is no print: bare lid, or a second copy of a part.
+    for f in range(len(boxes)):
+        if f not in used:
+            # Every detected box produces a file, including an entirely
+            # off-glass box that yields only white padding.
             faults.append(Fault("large", [], [f], math.inf))
 
     for fault in faults:

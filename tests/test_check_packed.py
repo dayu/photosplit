@@ -9,12 +9,16 @@ code.
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+from judge import outside_distance
+from photosplit.detect import DOUBT_TOUCHES_BORDER
+from photosplit.model import DetectResult, PhotoBox
 from synth import closest_distance_inches, lid_color
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -29,6 +33,28 @@ def tool():
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize("change,padding,degrees", [
+    ("8 mm of lid around", 80, 0), ("turned -1 degree", 0, -1),
+    ("8 mm of lid, turned 2 degrees", 80, 2),
+])
+def test_marked_copy_transforms_only_the_paper_visible_in_the_source(tool, change, padding, degrees):
+    # The estimated left corner is beyond the glass. The five vertices
+    # below trace the paper that could actually have been recorded.
+    pixels = np.broadcast_to(np.arange(160, dtype=np.uint8)[None, :, None], (100, 160, 3)).copy()
+    paper = np.array([[-20, 50], [50, 15], [100, 65], [25, 90]], float)
+    visible = np.array([[0, 40], [50, 15], [100, 65], [25, 90], [0, 50 + 20 * 40 / 45]])
+    page, marks, dpi = tool.marked_copy("sample.jpg", change, pixels, [paper], 254)
+    expected = visible + padding
+    if degrees:
+        angle = np.radians(degrees)
+        center = np.array(page.shape[1::-1]) / 2 + 0.5  # warpAffine uses pixel centers
+        rotate = np.array([[np.cos(angle), np.sin(angle)], [-np.sin(angle), np.cos(angle)]])
+        expected = (expected - center) @ rotate + center
+    got, expected = marks[0].astype(np.float32), expected.astype(np.float32)
+    assert dpi == 254
+    assert max(outside_distance(got, expected), outside_distance(expected, got)) < 0.001
 
 
 @pytest.mark.parametrize("arrange", ["side", "stack"])
@@ -87,6 +113,42 @@ def test_one_small_case_runs_and_is_judged(tool):
     assert outcome["kind"] == "right" and not outcome["flagged"]
     assert outcome["found"] == outcome["placed"] == 2
     assert outcome["lost_mm"] < 0.5 and outcome["extra_mm"] < 0.5
+
+
+@pytest.mark.parametrize("case", ["no doubt", "border doubt", "crash"])
+def test_auto_accepted_records_detection_status_on_a_wrong_scan(tool, monkeypatch, case):
+    pixels = np.zeros((100, 150, 3), np.uint8)
+    left = PhotoBox((25, 50), 50, 50, 0)
+    truth = [left, PhotoBox((100, 50), 50, 50, 0)]
+    if case == "border doubt":
+        left.doubts.append(DOUBT_TOUCHES_BORDER)
+
+    def detect(pixels, dpi):
+        if case == "crash":
+            raise RuntimeError("detector failed")
+        return DetectResult([left])
+
+    monkeypatch.setattr(tool, "detect_photos", detect)
+    monkeypatch.setattr(tool, "make_case_scan", lambda case: (pixels, truth))
+    monkeypatch.setattr(tool, "_scan", lambda name: pixels)
+    entry = {"file": "x.jpg", "prints": 2, "corners_dpi": 300,
+             "corners": [p.corners().tolist() for p in truth]}
+    results = [tool.run_fake({}), tool.run_real(("marks", entry, "as it is", True)),
+               tool.run_real(("count", entry, "as it is", True))]
+    for result in results:
+        assert result["kind"] != "right" and not result["flagged"]
+        assert result["auto_accepted"] == (case == "no doubt")
+        assert ("error" in result) == (case == "crash")
+
+
+def test_crashed_real_original_is_counted_and_written_to_json(tool, monkeypatch, tmp_path):
+    entry = {"file": "missing.jpg", "prints": 2}
+    monkeypatch.setattr(tool, "real_jobs", lambda: [("marks", entry, "the file as it is", None)])
+    monkeypatch.setattr(tool, "ROOT", tmp_path)
+    path = tmp_path / "results.jsonl"
+    assert tool.main(["real", "--workers", "1", "--max-silent", "0", "--json", str(path)]) == 1
+    record = json.loads(path.read_text())
+    assert record["kind"] == "lost" and record["error"] and not record["auto_accepted"]
 
 
 def test_table_counts_silent_and_flagged_results_apart(tool, capsys):

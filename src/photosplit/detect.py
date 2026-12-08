@@ -2471,7 +2471,7 @@ def _lid_model(work: np.ndarray, pixels: np.ndarray, band: np.ndarray, marked: n
     Each 1 mm cell is then tested against the background read from the
     empty coarse cells around it.
 
-    Returns None when the scan is too small for the model.
+    Returns None when the scan or its usable background sample is too small.
     """
     h, w = work.shape[:2]
     channels = work.shape[2]
@@ -2502,10 +2502,6 @@ def _lid_model(work: np.ndarray, pixels: np.ndarray, band: np.ndarray, marked: n
         return None
     color = np.median(values[seed][:, :channels], axis=0)
     seed &= _channel_max(np.abs(values[:, :, :channels] - color[None, None, :])) <= LID_GROUP_LEVELS
-    texture = np.median(values[seed][:, channels:], axis=0)
-    floors = np.array([LID_MIN_LEVELS] + [LID_MIN_CAST] * (2 if channels == 3 else 0)
-                      + [max(LID_MIN_TEXTURE, LID_MIN_TEXTURE_SHARE * float(t)) for t in texture],
-                      np.float32)
 
     # Coarse cells: the mean over the cells that count.
     rows, columns = -(-hc // m), -(-wc // m)
@@ -2522,8 +2518,16 @@ def _lid_model(work: np.ndarray, pixels: np.ndarray, band: np.ndarray, marked: n
         return out / np.maximum(share, 1e-6)[:, :, None], share * (m * m)
 
     seed_mean, seed_count = coarse_mean(seed)
-    clean_mean, clean_count = coarse_mean(clean)
     is_seed = seed_count >= 3
+    if not is_seed.any():
+        # Sparse exposed lid can leave individual matching cells without
+        # a single coarse cell on which to measure the background slope.
+        return None
+    texture = np.median(values[seed][:, channels:], axis=0)
+    floors = np.array([LID_MIN_LEVELS] + [LID_MIN_CAST] * (2 if channels == 3 else 0)
+                      + [max(LID_MIN_TEXTURE, LID_MIN_TEXTURE_SHARE * float(t)) for t in texture],
+                      np.float32)
+    clean_mean, clean_count = coarse_mean(clean)
     coarse = np.where(is_seed[:, :, None], seed_mean, clean_mean)
     # A coarse cell can be empty only when most of it is unmarked.
     usable = clean_count >= 0.5 * m * m

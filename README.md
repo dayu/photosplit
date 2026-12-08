@@ -305,8 +305,11 @@ known print boundaries on synthetic scans (`fake`) and checks variations
 of real packed scans (`real`). The synthetic
 benchmark excludes scans at 200 dpi or below. Its quick run (`fake`) has
 168 cases. With the sample photos installed, `fake --full` has 9,736 cases
-at 300 dpi and 788 at 600 dpi. The 300 dpi cases provide comparison data
-below the target capture resolution. `tools/check_gap_grid.py`
+at 300 dpi and 788 at 600 dpi. To measure the target resolution separately,
+run `uv run python tools/check_packed.py fake --full --fake-dpi 600 --json packed-600.jsonl`.
+The [accuracy audit](SCAN_TEST_SAMPLES.md#recognition-accuracy-audit-2026-12-08)
+compares paper geometry, missed warnings and review workload. The 300 dpi
+cases provide comparison data below the target capture resolution. `tools/check_gap_grid.py`
 runs the program and the gap-grid prototype in `tools/gap_grid_prototype.py`
 on the same fake and real scans with the same pass rule.
 

@@ -137,6 +137,17 @@ def _cheap(case):
             "extra_mm": float("inf"), "found": 1, "placed": 1, "seconds": 0.0}
 
 
+def test_capture_dpi_filter_includes_cases_with_unknown_dpi(tool, monkeypatch, tmp_path):
+    cases = [{"dpi": dpi, "known": known} for dpi in (300, 600) for known in (False, True)]
+    sets = {"trial": ("test cases", [("row", case) for case in cases])}
+    monkeypatch.setattr(tool, "fake_sets", lambda full, cut: sets)
+    monkeypatch.setattr(tool, "run_fake", _cheap)
+    path = tmp_path / "results.jsonl"
+    assert tool.main(["fake", "--fake-dpi", "600", "--workers", "1", "--json", str(path)]) == 0
+    keys = [json.loads(row)["key"] for row in path.read_text().splitlines()]
+    assert sorted(keys) == sorted(tool.case_key(case) for case in cases if case["dpi"] == 600)
+
+
 def test_shards_split_the_cases_without_loss_or_overlap(tool, monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(tool, "run_fake", _cheap)
     seen = []

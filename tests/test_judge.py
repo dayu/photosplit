@@ -100,10 +100,12 @@ def test_box_with_lid_around_the_print_is_too_large():
     assert verdict.lost_px < 0.01
 
 
-def test_photo_of_bare_lid_is_too_large():
-    lid = PhotoBox((1300.0, 100.0), 100.0, 100.0, 0.0)
-    verdict = judge([box(LEFT), box(RIGHT), lid], [], TRUTH, SHAPE, TOLERANCE)
+@pytest.mark.parametrize("x", [1300.0, 1500.0], ids=["bare-lid", "outside-scan"])
+def test_output_without_a_print_is_too_large(x):
+    empty = PhotoBox((x, 100.0), 100.0, 100.0, 0.0)
+    verdict = judge([box(LEFT), box(RIGHT), empty], [], TRUTH, SHAPE, TOLERANCE)
     assert verdict.kind == "large" and verdict.faults[0].photos == [2]
+    assert verdict.silent
 
 
 def test_lost_paper_is_worse_than_a_join_and_a_join_worse_than_too_large():

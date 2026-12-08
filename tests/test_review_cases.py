@@ -44,6 +44,17 @@ def _case_name(case):
     return f"{case['kind']}-{case.get('layout') or case.get('line') or case.get('what')}-{case['seed']}"
 
 
+def test_packed_page_with_scattered_lid_samples_returns_a_result(tool):
+    case = dict(kind="lined", layout="tall print between two columns of three",
+                pattern="both sides touch, rows gap", line="white divider 1 mm",
+                gap=0.6, seam=1.0, radius=0.0, tilt=0.0, margin=0, transpose=False,
+                pictures="drawn", dpi=150, known=False, seed=1)
+    result = tool.run_fake(case)
+    assert "error" not in result, result
+    assert result["found"] > 0
+    assert result["kind"] == "right" or result["flagged"], result
+
+
 @pytest.mark.parametrize("case", CASES["parted_not"], ids=_case_name)
 def test_a_line_in_a_picture_in_line_with_gaps_does_not_cut_the_print(tool, case):
     _needs_photos(tool, case)
@@ -305,9 +316,10 @@ def test_recovered_scan_keeps_the_cut_doubt_on_a_clipped_print(tool, known):
     assert len(result.photos) == len(corners)
     verdict = judge(result.photos, result.doubts, corners, pixels.shape,
                     tool.MARKED_TOLERANCE_MM * dpi / tool.MM)
-    for fault in verdict.faults:
-        if fault.kind == "lost":
-            # The second look found a cut across the lower-left picture.
-            # Retaining its original corners must also retain that evidence
-            # on the crop itself when the hand marks show a clipped print.
-            assert any(detect.DOUBT_CUT_CROSSES in result.photos[i].doubts for i in fault.photos)
+    assert verdict.kind == "right"
+    # The second look found an uncertain cut across the lower-left print
+    # (third mark). Keeping its first-pass box must retain that warning,
+    # including when the box does cover all the paper visible on the glass.
+    center = corners[2].mean(axis=0)
+    lower_left = min(result.photos, key=lambda p: np.linalg.norm(p.center - center))
+    assert detect.DOUBT_CUT_CROSSES in lower_left.doubts

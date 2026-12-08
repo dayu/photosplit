@@ -150,13 +150,13 @@ real: the real scans in samples/real/. Scans with hand-marked corners in
     200 dpi, compressed, each print painted out in turn, cropped to
     remove rows or columns of prints), with the resolution known and
     unknown, and judged against their hand-marked corners moved the same
-    way, to 1.5 mm. Marks of prints that ran off the original scan land on
-    lid once a margin is added, so such copies show "lost" even when the
-    photo count is right. samples/real/ is not in git, so this part is
-    skipped when no such file is there.
+    way, to 1.5 mm. For rotated and padded copies, only paper visible
+    on the original glass moves with the image. samples/real/ is not in git,
+    so this part is skipped when no such file is there.
 
 Options:
     --full           the large run of the fake part
+    --fake-dpi N     only synthetic cases captured at this resolution
     --set NAME       run only this set (may be given several times)
     --workers N      number of worker processes (default: one per CPU
                      core)
@@ -170,8 +170,11 @@ Options:
                      cases. Used to spread one run over several machines.
     --json PATH      write one record per case to PATH, one JSON object per
                      line: part, sets, key, kind (right, lost, join or
-                     large), flagged, doubtful, found, placed, lost_mm,
-                     extra_mm, seconds, and error when the program crashed.
+                     large), flagged, doubtful, auto_accepted, found, placed,
+                     lost_mm, extra_mm, seconds, and error when the program crashed.
+                     auto_accepted follows the default CLI detection status:
+                     true if detection completed with no scan or photo doubt,
+                     including border doubts in that check. File export is not tested.
                      Records of the real part also hold file, change and
                      known, and the boxes found on the quarter-turned and
                      mirrored copies.
@@ -202,7 +205,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
 
-from judge import judge  # noqa: E402
+from judge import judge, visible_polygon  # noqa: E402
 from synth import (CLIPPED_LID_LEVEL, LIGHT_LID_LEVEL, PAPER_WHITE, SEAM_TINT,  # noqa: E402
                    SEAM_WIDTH_MM, PhotoSpec, add_seam_line, closest_distance_inches, fit_picture,
                    lid_color, make_picture, make_scan, real_shadow, visible_box_error)
@@ -1698,13 +1701,14 @@ def run_fake(case: dict):
         result = detect_photos(pixels, dpi if full["known"] else None)
     except Exception as error:  # noqa: BLE001 - a crash is a result to count
         # A crash saves no photo: every print is lost, and nothing says so.
-        return {"kind": "lost", "flagged": False, "doubtful": False, "lost_mm": math.inf,
-                "extra_mm": 0.0, "found": 0, "placed": len(truth),
+        return {"kind": "lost", "flagged": False, "doubtful": False, "auto_accepted": False,
+                "lost_mm": math.inf, "extra_mm": 0.0, "found": 0, "placed": len(truth),
                 "seconds": time.time() - started, "error": f"{type(error).__name__}: {error}"}
     seconds = time.time() - started
     verdict = judge(result.photos, result.doubts, [t.corners() for t in truth], pixels.shape,
                     TOLERANCE_MM * dpi / MM)
     return {"kind": verdict.kind, "flagged": verdict.flagged, "doubtful": verdict.doubtful,
+            "auto_accepted": not result.doubtful,
             "lost_mm": verdict.lost_px * MM / dpi, "extra_mm": verdict.extra_px * MM / dpi,
             "found": len(result.photos), "placed": len(truth), "seconds": seconds}
 
@@ -2317,7 +2321,7 @@ def describe(case: dict) -> str:
 
 
 def fake(full: bool, wanted: list[str] | None, workers: int, list_silent: bool,
-         shard=None, records: list | None = None) -> int:
+         shard=None, records: list | None = None, fake_dpi: int | None = None) -> int:
     """Run the fake sets and print their tables. Returns the number of
     silent failures on a light lid.
 
@@ -2325,6 +2329,10 @@ def fake(full: bool, wanted: list[str] | None, workers: int, list_silent: bool,
     order of their keys, modulo N, is one of the numbers. records: a list
     to add one record per case to (see write_records)."""
     sets = chosen_sets(fake_sets(full, cut=bool(wanted)), wanted)
+    if fake_dpi is not None:
+        sets = {name: (title, [(label, case) for label, case in rows
+                               if case.get("dpi", DEFAULTS["dpi"]) == fake_dpi])
+                for name, (title, rows) in sets.items()}
     cases: dict[str, dict] = {}
     names: dict[str, set] = {}
     for name, (_, rows) in sets.items():
@@ -2341,7 +2349,7 @@ def fake(full: bool, wanted: list[str] | None, workers: int, list_silent: bool,
           + (f", shard {sorted(shard[0])} of {shard[1]}" if shard else "")
           + ("" if PHOTOS else ", samples/photos is absent so no real photos are used"))
     if not cases:
-        print("No synthetic scans above 200 dpi in the selected sets.")
+        print("No synthetic scans match the selected sets and resolution.")
     if not order:
         return 0
     started = time.time()
@@ -2587,19 +2595,24 @@ def _turned(pixels: np.ndarray, corners: list, dpi: float, margin_mm: float, deg
     gray = cv2.cvtColor(pixels, cv2.COLOR_RGB2GRAY)
     lid = tuple(int(v) for v in pixels[gray > np.percentile(gray, 97)].mean(axis=0))
     m = int(round(margin_mm * dpi / MM))
-    out, moved = pixels, corners
+    out = pixels
+    # Off-glass marks estimate the physical print's size. Padding or
+    # rotating the scan can only move paper captured in the source.
+    moved = [p for c in corners if (p := visible_polygon(c, pixels.shape)) is not None]
     if m:
         out = cv2.copyMakeBorder(pixels, m, m, m, m, cv2.BORDER_CONSTANT, value=lid)
         edge = np.ones(out.shape[:2], bool)
         edge[m:-m, m:-m] = False
         out = _lid_fill(out, edge, np.random.default_rng(5))
-        moved = [c + m for c in corners]
+        moved = [c + m for c in moved]
     if degrees:
         height, width = out.shape[:2]
         matrix = cv2.getRotationMatrix2D((width / 2, height / 2), -degrees, 1.0)
         out = cv2.warpAffine(out, matrix, (width, height), flags=cv2.INTER_LINEAR,
                              borderMode=cv2.BORDER_CONSTANT, borderValue=lid)
-        moved = [np.hstack([c, np.ones((4, 1))]) @ matrix.T for c in moved]
+        # Mark coordinates measure from the pixel edge; OpenCV's transform
+        # measures from the center of the first pixel.
+        moved = [(c - 0.5) @ matrix[:, :2].T + matrix[:, 2] + 0.5 for c in moved]
     return out, moved
 
 
@@ -2683,9 +2696,10 @@ def run_real(job):
             record["doubtful"] = record["kind"] == "right" and record["flagged"]
             if record["kind"] == "right":
                 record["flagged"] = False
+        record["auto_accepted"] = not result.doubtful
     except Exception as error:  # noqa: BLE001 - a crash is a result to count
-        record.update(kind="lost", flagged=False, doubtful=False, found=0, lost_mm=None,
-                      extra_mm=None, error=f"{type(error).__name__}: {error}")
+        record.update(kind="lost", flagged=False, doubtful=False, auto_accepted=False, found=0,
+                      lost_mm=None, extra_mm=None, error=f"{type(error).__name__}: {error}")
     record["seconds"] = time.time() - started
     return record
 
@@ -2762,8 +2776,9 @@ def real(workers: int, shard=None, records: list | None = None) -> int:
             state = "right" if record["kind"] == "right" else (
                 f"{record['kind']}, {'flagged' if record['flagged'] else 'SILENT'}")
             silent += record["kind"] != "right" and not record["flagged"]
-            print(f"  {record['file']}: {state}; paper lost {record['lost_mm']:.1f} mm,"
-                  f" extra crop {record['extra_mm']:.1f} mm (hand-marked corners)")
+            geometry = ("geometry unavailable" if "error" in record else
+                        f"paper lost {record['lost_mm']:.1f} mm, extra crop {record['extra_mm']:.1f} mm")
+            print(f"  {record['file']}: {state}; {geometry} (hand-marked corners)")
     counted = [r for r in results if r["sets"] == ["real"]]
     for r in counted:
         if r["kind"] != "right":
@@ -2837,6 +2852,8 @@ def main(argv=None) -> int:
     parser.add_argument("parts", nargs="*", choices=["fake", "real", []],
                         help="fake, real or both (default both)")
     parser.add_argument("--full", action="store_true", help="the large run of the fake part")
+    parser.add_argument("--fake-dpi", type=int, choices=(300, 600),
+                        help="select synthetic scans by capture DPI, including cases with DPI withheld")
     parser.add_argument("--set", action="append", dest="sets", metavar="NAME",
                         help="run only this set of the fake part; may be repeated")
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 1,
@@ -2855,11 +2872,13 @@ def main(argv=None) -> int:
     shard = parse_shard(args.shard)
     records: list[dict] | None = [] if args.json else None
     silent = 0
-    # Only a sharded or recorded run passes these, so that a stand-in for
-    # fake() with the first four arguments still works.
     extra = {"shard": shard} if shard else {}
     if records is not None:
         extra["records"] = records
+    if args.fake_dpi is not None:
+        if "fake" not in parts:
+            parser.error("--fake-dpi requires the fake benchmark")
+        extra["fake_dpi"] = args.fake_dpi
     if "fake" in parts:
         silent += fake(args.full, args.sets, workers, args.list_silent, **extra)
     if "real" in parts:
